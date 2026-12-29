@@ -6,19 +6,24 @@ import {
   type SessionChange,
   type StoredSession,
 } from "../bots/history";
-import { botChatRow, createdSessionId, storedView, type SessionSnapshot } from "../chat/session";
+import { createdSessionId, storedView, type SessionSnapshot } from "../chat/session";
+import type { TimelineItem } from "../chat/reduce";
 import type { HermesClient } from "../protocol/client";
 import { FeatureError } from "../protocol/failure";
 import type { Surface } from "./useChat";
+
+type HistoryRow = Pick<StoredSession, "id" | "title" | "botChat">;
+export type StoredSelection = HistoryRow & { profile: string };
 
 export interface SessionHistoryDeps {
   clientRef: RefObject<HermesClient | null>;
   profileRef: RefObject<string>;
   surfaceRef: RefObject<Surface>;
   sessionRef: RefObject<string | null>;
-  viewingStoredRef: RefObject<boolean>;
-  botChatIds: RefObject<Record<string, string>>;
+  selectedRef: RefObject<StoredSelection | null>;
+  switchGen: RefObject<number>;
   gatewayBase: () => string;
+  setItems: Dispatch<SetStateAction<TimelineItem[]>>;
   setSessionId: Dispatch<SetStateAction<string | null>>;
   setHistoryPending: Dispatch<SetStateAction<boolean>>;
   setViewingStored: Dispatch<SetStateAction<boolean>>;
@@ -40,9 +45,10 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     profileRef,
     surfaceRef,
     sessionRef,
-    viewingStoredRef,
-    botChatIds,
+    selectedRef,
+    switchGen,
     gatewayBase,
+    setItems,
     setSessionId,
     setHistoryPending,
     setViewingStored,
@@ -54,7 +60,7 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     openProfileChat,
   } = deps;
 
-  const retryChat = useCallback(async () => {
+  const backToBotChat = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
     try {
@@ -93,30 +99,37 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
   );
 
   const openStoredSession = useCallback(
-    async (row: StoredSession) => {
+    async (row: HistoryRow) => {
       const client = clientRef.current;
-      if (!client) return;
+      if (!client || surfaceRef.current !== "bot") return;
+      const generation = ++switchGen.current;
       const name = profileRef.current;
+      if (selectedRef.current?.id !== row.id) setItems([]);
+      const view = storedView(row);
+      setViewingStored(view.viewingStored);
+      setStoredTitle(view.title);
+      selectedRef.current = row.botChat ? null : { ...row, profile: name };
+      sessionRef.current = null;
+      setSessionId(null);
       setHistoryPending(true);
-      viewingStoredRef.current = !row.botChat;
       try {
         const snapshot = await client.request<SessionSnapshot>("session.resume", {
           profile: name,
           session_id: row.id,
         });
-        if (profileRef.current !== name || surfaceRef.current !== "bot") return;
-        sessionRef.current = row.id;
-        setSessionId(row.id);
-        if (row.botChat) botChatIds.current[name] = row.id;
+        if (switchGen.current !== generation) return;
+        const id = snapshot.session_id;
+        if (typeof id !== "string" || !id.trim())
+          throw new FeatureError("session.resume", new Error("no session id"));
+        sessionRef.current = id;
+        setSessionId(id);
         applySnapshot(snapshot);
-        const view = storedView(row);
-        setViewingStored(view.viewingStored);
-        setStoredTitle(view.title);
         setHistoryPending(false);
         setChatLookupFailed(false);
         setActionError("");
       } catch (error) {
-        viewingStoredRef.current = false;
+        if (switchGen.current !== generation) return;
+        setChatLookupFailed(true);
         setHistoryPending(false);
         noteAction("session.resume", error);
       }
@@ -128,6 +141,7 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     async (title: string) => {
       const client = clientRef.current;
       if (!client) throw new Error("offline");
+      const generation = ++switchGen.current;
       const name = profileRef.current;
       const label = title.trim();
       const created = await client.request<SessionSnapshot & { stored_session_id?: string }>(
@@ -138,12 +152,18 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
           source: "gui",
         },
       );
-      if (profileRef.current !== name || surfaceRef.current !== "bot") return;
+      if (switchGen.current !== generation || surfaceRef.current !== "bot") return;
       const id = createdSessionId(created);
       if (!id) throw new FeatureError("session.create", new Error("no session id"));
+      if (!created.session_id) return openStoredSession({ id, title: label, botChat: false });
       sessionRef.current = id;
       setSessionId(id);
-      viewingStoredRef.current = true;
+      selectedRef.current = {
+        id: created.stored_session_id || id,
+        title: label,
+        botChat: false,
+        profile: name,
+      };
       applySnapshot(created);
       setViewingStored(true);
       setStoredTitle(label);
@@ -151,24 +171,14 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
       setChatLookupFailed(false);
       setActionError("");
     },
-    [applySnapshot],
+    [applySnapshot, openStoredSession],
   );
 
-  const backToBotChat = useCallback(async () => {
-    const client = clientRef.current;
-    const name = profileRef.current;
-    const id = botChatIds.current[name];
-    if (client && id) {
-      await openStoredSession(botChatRow(id));
-      return;
-    }
-    if (!client) return;
-    try {
-      await openProfileChat(client, name);
-    } catch (error) {
-      noteAction("session.list", error);
-    }
-  }, [noteAction, openProfileChat, openStoredSession]);
+  const retryChat = useCallback(async () => {
+    const selected = selectedRef.current;
+    if (selected?.profile === profileRef.current) return openStoredSession(selected);
+    await backToBotChat();
+  }, [backToBotChat, openStoredSession]);
 
   return {
     retryChat,

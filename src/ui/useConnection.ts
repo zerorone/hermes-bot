@@ -51,7 +51,7 @@ export interface Credentials {
 
 /** What the link needs from the chat. Read at call time, so they may change on every render. */
 export interface ConnectionDeps {
-  /** A new client with the chat's event handlers on it. Called once, before the first socket. */
+  /** A new client with the chat's event handlers for one signed-in identity. */
   createClient: () => HermesClient;
   /** Read what the chat shows once a socket is attached. */
   afterAttach: (client: HermesClient) => Promise<void>;
@@ -147,7 +147,20 @@ export function useConnection(deps: ConnectionDeps) {
       .catch((error) => logRequestFailure("connections_list", error));
   }, []);
 
+  const clearClient = useCallback(() => {
+    // Replay cursors belong to one sign-in and survive a socket close.
+    depsRef.current.onLogout();
+    clientRef.current?.close();
+    clientRef.current = null;
+    socketRef.current?.close();
+    socketRef.current = null;
+  }, []);
+
   const attachClient = useCallback(async (socket: FrameSocket) => {
+    if (stoppedRef.current) {
+      socket.close();
+      return;
+    }
     let client = clientRef.current;
     if (!client) {
       client = depsRef.current.createClient();
@@ -164,6 +177,7 @@ export function useConnection(deps: ConnectionDeps) {
     socketRef.current?.close();
     socketRef.current = socket;
     await client.attach(socket);
+    if (stoppedRef.current || clientRef.current !== client) return;
     setStatus("open");
     setFailure(null);
     setPhase("chat");
@@ -182,6 +196,15 @@ export function useConnection(deps: ConnectionDeps) {
       if (connectingRef.current && !options?.nested) return null;
       connectingRef.current = true;
       stoppedRef.current = false;
+      const previous = credentialsRef.current;
+      const changedAccount =
+        credentials &&
+        (credentials.serverUrl !== previous?.serverUrl ||
+          credentials.username !== previous?.username);
+      if (clientRef.current && (changedAccount || options?.nested)) {
+        depsRef.current.beforeLeave();
+        clearClient();
+      }
       depsRef.current.onDial();
       if (credentials) {
         credentialsRef.current = credentials;
@@ -223,7 +246,7 @@ export function useConnection(deps: ConnectionDeps) {
         if (!options?.nested) connectingRef.current = false;
       }
     },
-    [attachClient, openSocket],
+    [attachClient, clearClient, openSocket],
   );
 
   const connectCloud = useCallback(
@@ -250,6 +273,7 @@ export function useConnection(deps: ConnectionDeps) {
         });
         const status = await readTauriStatus();
         applyScope(status?.connection_id ?? saved.connection_id ?? "", status?.route ?? "");
+        credentialsRef.current = null;
         setAuthMode("oauth");
         setServerUrl(saved.server_url);
         setUsername("");
@@ -486,16 +510,14 @@ export function useConnection(deps: ConnectionDeps) {
     carryPreviewSignIn(null);
     setStatus("closed");
     setPhase("onboarding");
-    depsRef.current.onLogout();
-    clientRef.current?.close();
-    socketRef.current?.close();
+    clearClient();
     if (isTauri()) {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("credentials_clear");
       await disconnectTauri();
       refreshConnections();
     }
-  }, [refreshConnections]);
+  }, [clearClient, refreshConnections]);
 
   return {
     clientRef,

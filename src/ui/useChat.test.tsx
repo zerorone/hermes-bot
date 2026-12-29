@@ -4,9 +4,10 @@
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startMock } from "../../mock/gateway.mjs";
 import { declinedValue, saveLoginAnswer } from "../chat/native";
+import { HermesClient } from "../protocol/client";
 import { useChat } from "./useChat";
 
 // The page origin above and the mock port must match: the browser build talks to
@@ -88,8 +89,24 @@ describe("useChat against the mock gateway", () => {
     await mock.close();
   });
 
-  async function signIn(password = "demo") {
-    return run((chat) => chat.connectWith({ serverUrl: ORIGIN, username: "demo", password }));
+  async function signIn(password = "demo", username = "demo") {
+    return run((chat) => chat.connectWith({ serverUrl: ORIGIN, username, password }));
+  }
+
+  async function dropAndReconnect() {
+    const start = mock.state.calls.length;
+    await act(async () => {
+      await fetch(`${ORIGIN}/mock/drop`, { method: "POST" });
+    });
+    // The socket opens before the transcript loads. Rooms are checked after it settles.
+    await waitFor(
+      (chat) =>
+        chat.status === "open" &&
+        !chat.historyPending &&
+        mock.state.calls.slice(start).some((call) => call.method === "groups.capabilities"),
+      "the reconnect",
+      8000,
+    );
   }
 
   it("boots into onboarding when no login is saved", () => {
@@ -358,29 +375,116 @@ describe("useChat against the mock gateway", () => {
     await signIn();
     await waitFor((chat) => !chat.historyPending, "history");
     const session = chat().sessionId;
-    const handshakes = async () => {
-      const calls = (await (await fetch(`${ORIGIN}/mock/calls`)).json()) as { method: string }[];
-      return calls.filter((call) => call.method === "client.capabilities").length;
-    };
-    const before = await handshakes();
-    await act(async () => {
-      await fetch(`${ORIGIN}/mock/drop`, { method: "POST" });
-    });
-    const started = Date.now();
-    while ((await handshakes()) <= before) {
-      if (Date.now() - started > 8000) throw new Error("the client never dialed again");
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      });
-    }
-    await waitFor((chat) => chat.status === "open", "the reconnect", 8000);
+    await dropAndReconnect();
     expect(chat().phase).toBe("chat");
     expect(chat().failure).toBeNull();
     expect(chat().sessionId).toBe(session);
   });
 
+  it("resumes the selected history and sends the next message there exactly once", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    await run((chat) => chat.openStoredSession(row));
+    expect(chat().sessionId).toBe(row.id);
+    const start = mock.state.calls.length;
+    await dropAndReconnect();
+
+    expect(chat().sessionId).toBe(row.id);
+    expect(chat().viewingStored).toBe(true);
+    expect(chat().storedTitle).toBe(row.title);
+    expect(messages(chat(), "user")).toEqual(["Keep the quote."]);
+    expect(messages(chat(), "assistant")).toEqual(["Quote saved."]);
+    expect(await run((chat) => chat.send("revise it"))).toBe(true);
+    await waitFor((chat) => messages(chat, "assistant").includes("Got it: revise it"), "reply");
+    const calls = mock.state.calls.slice(start);
+    expect(calls.filter((call) => call.method === "session.create")).toHaveLength(0);
+    expect(calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+      { params: { profile: "default", session_id: row.id, text: "revise it" } },
+    ]);
+  });
+
+  it("uses the live resume handle but reopens the stored id on the next socket", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    // The mock normally returns identical ids. Only the first resume has a distinct handle.
+    const request = vi.spyOn(HermesClient.prototype, "request").mockResolvedValueOnce({
+      session_id: "live-first",
+      stored_session_id: row.id,
+    });
+    try {
+      await run((chat) => chat.openStoredSession(row));
+      expect(request).toHaveBeenCalledWith("session.resume", {
+        profile: "default",
+        session_id: row.id,
+      });
+      expect(chat().sessionId).toBe("live-first");
+    } finally {
+      request.mockRestore();
+    }
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe(row.id);
+    expect(messages(chat(), "user")).toEqual(["Keep the quote."]);
+  });
+
+  it("restores a new conversation without repeating an accepted prompt or its creation", async () => {
+    await signIn();
+    await run((chat) => chat.startConversation("Trip draft"));
+    const id = chat().sessionId;
+    expect(await run((chat) => chat.send("STATUS itinerary"))).toBe(true);
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe(id);
+    expect(chat().storedTitle).toBe("Trip draft");
+    expect(messages(chat(), "user")).toEqual(["STATUS itinerary"]);
+    expect(mock.state.calls.filter((call) => call.method === "session.create")).toHaveLength(1);
+    expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toHaveLength(1);
+    await run((chat) => chat.interrupt());
+    await run((chat) => chat.selectProfile("pesquisa"));
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe("s-bot-pesquisa");
+    expect(chat().viewingStored).toBe(false);
+  });
+
+  it("blocks sending and retries the same record if history cannot be restored", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    await run((chat) => chat.openStoredSession(row));
+    await run((chat) => chat.changeSession(row.id, { operation: "delete" }));
+    const start = mock.state.calls.length;
+    await dropAndReconnect();
+
+    expect(chat().sessionId).toBeNull();
+    expect(chat().chatLookupFailed).toBe(true);
+    expect(chat().actionError).toContain("session.resume");
+    expect(await run((chat) => chat.send("do not deliver"))).toBe(false);
+    await run((chat) => chat.retryChat());
+    expect(chat().sessionId).toBeNull();
+    const calls = mock.state.calls.slice(start);
+    expect(calls.filter((call) => call.method === "session.resume")).toMatchObject([
+      { params: { session_id: row.id } },
+      { params: { session_id: row.id } },
+    ]);
+    expect(calls.some((call) => ["session.create", "prompt.submit"].includes(call.method))).toBe(
+      false,
+    );
+    let back: Promise<void>;
+    act(() => {
+      back = chat().backToBotChat();
+    });
+    expect(messages(chat(), "user")).toContain("Hi, what can you do?");
+    expect(messages(chat(), "user")).not.toContain("Keep the quote.");
+    await act(async () => back);
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe("s-bot-default");
+    expect(chat().actionError).toBe("");
+  });
+
   it("signs out and clears the chat state", async () => {
     await signIn();
+    await run((chat) => chat.startConversation("Trip draft"));
+    const previous = chat().sessionId;
     await run((chat) => chat.setTasksOpen(true));
     await run((chat) => chat.logout());
     expect(chat().phase).toBe("onboarding");
@@ -389,6 +493,29 @@ describe("useChat against the mock gateway", () => {
     expect(chat().items).toEqual([]);
     expect(chat().sessionId).toBeNull();
     expect(chat().tasksOpen).toBe(false);
+    expect(chat().viewingStored).toBe(false);
+    expect(chat().storedTitle).toBe("");
+
+    const start = mock.state.calls.length;
+    await signIn();
+    expect(chat().sessionId).toBe("s-bot-default");
+    expect(mock.state.calls.slice(start).some((call) => call.params.session_id === previous)).toBe(
+      false,
+    );
+  });
+
+  it("drops the selected conversation when switching accounts on the same gateway", async () => {
+    await signIn();
+    await run((chat) => chat.startConversation("Private draft"));
+    const previous = chat().sessionId;
+    const start = mock.state.calls.length;
+    Object.assign(mock.state, { username: "other" });
+    expect(await signIn(undefined, "other")).toBeNull();
+    expect(chat().viewingStored).toBe(false);
+    expect(chat().sessionId).toBe("s-bot-default");
+    expect(mock.state.calls.slice(start).some((call) => call.params.session_id === previous)).toBe(
+      false,
+    );
   });
 
   it("opens the bots list on a phone cold start and keeps the screen across a resume", async () => {

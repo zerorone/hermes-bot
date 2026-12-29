@@ -105,7 +105,7 @@ import { useBotActions } from "./useBotActions";
 import { useBotSettings } from "./useBotSettings";
 import { useModels } from "./useModels";
 import { useRoomActions } from "./useRoomActions";
-import { useSessionHistory } from "./useSessionHistory";
+import { useSessionHistory, type StoredSelection } from "./useSessionHistory";
 import { useTaskActions } from "./useTaskActions";
 import { phoneApp } from "./phone-nav";
 import { readSidePanelOpen } from "./side-panel-state";
@@ -216,6 +216,9 @@ export function useChat() {
     afterAttach: (client) => afterAttach(client),
     onLinkLost: () => {
       releaseQueueRef.current = false;
+      switchGen.current++;
+      sessionRef.current = null;
+      setSessionId(null);
     },
     onDial: () => setIndicator(freshIndicator()),
     beforeLeave: () => declineOpenSecrets(),
@@ -286,8 +289,7 @@ export function useChat() {
   const [chatLookupFailed, setChatLookupFailed] = useState(false);
   const [viewingStored, setViewingStored] = useState(false);
   const [storedTitle, setStoredTitle] = useState("");
-  const viewingStoredRef = useRef(false);
-  const botChatIds = useRef<Record<string, string>>({});
+  const selectedRef = useRef<StoredSelection | null>(null);
   const [cards, setCards] = useState<Record<string, ChatFile[]>>({});
   const busyRef = useRef(false);
   const [botPreviews, setBotPreviews] = useState<Record<string, PreviewEntry>>({});
@@ -381,32 +383,15 @@ export function useChat() {
   }, []);
 
   const applySnapshot = useCallback((snapshot: SessionSnapshot) => {
-    const nextItems = snapshotItems(snapshot);
-    setItems(nextItems);
+    setItems(snapshotItems(snapshot));
     const owner = profileRef.current;
-    const sessionKey = snapshot.session_id || sessionRef.current;
-    if (sessionKey) historyCache.current.set(sessionKey, nextItems);
-    if (owner) historyCache.current.set(`bot:${owner}`, nextItems);
+    const id = snapshot.session_id || sessionRef.current || "";
     const running = snapshotRunning(snapshot);
     const generation = snapshotGeneration(snapshot);
-    turnRef.current = onSnapshot(
-      turnRef.current,
-      snapshot.session_id || sessionRef.current || "",
-      running,
-      generation,
-    );
+    turnRef.current = onSnapshot(turnRef.current, id, running, generation);
     setStreaming(turnRef.current.streaming);
-    setWorking((current) =>
-      noteSessionRunning(
-        current,
-        snapshot.session_id || sessionRef.current || "",
-        profileRef.current,
-        running,
-        generation,
-      ),
-    );
+    setWorking((current) => noteSessionRunning(current, id, owner, running, generation));
     setIndicator((state) => indicatorAfterSnapshot(state, turnRef.current.streaming, Date.now()));
-    const id = snapshot.session_id || sessionRef.current;
     if (id) fencesRef.current.set(id, notePolicySnapshot(fencesRef.current.get(id), snapshot));
     if (id && snapshot.todo_state) {
       const todos = parseTodos(snapshot.todo_state);
@@ -826,9 +811,19 @@ export function useChat() {
     [rememberRoomLine],
   );
 
+  const clearSession = useCallback(() => {
+    selectedRef.current = null;
+    setViewingStored(false);
+    setStoredTitle("");
+    setChatLookupFailed(false);
+    sessionRef.current = null;
+    setSessionId(null);
+    return ++switchGen.current;
+  }, []);
+
   const openProfileChat = useCallback(
     async (client: HermesClient, name: string) => {
-      const generation = ++switchGen.current;
+      const generation = clearSession();
       surfaceRef.current = "bot";
       setSurface("bot");
       roomRef.current = null;
@@ -845,25 +840,16 @@ export function useChat() {
         taskProfileRef.current = name;
         setTaskProfileState(name);
       }
-      const known = previewsRef.current[name]?.sessionId ?? null;
-      sessionRef.current = known;
-      setSessionId(known);
       const cached = historyCache.current.get(`bot:${name}`);
-      if (cached) {
-        setItems(cached);
-        setHistoryPending(false);
-      } else {
-        setItems([]);
-        setHistoryPending(true);
-      }
+      setItems(cached ?? []);
+      setHistoryPending(!cached);
       let opened: { sessionId: string; snapshot: SessionSnapshot };
       try {
         opened = await openBotChat<SessionSnapshot>(client, name);
       } catch (error) {
-        if (switchGen.current === generation) {
-          setHistoryPending(false);
-          setChatLookupFailed(true);
-        }
+        if (switchGen.current !== generation) return;
+        setHistoryPending(false);
+        setChatLookupFailed(true);
         throw error;
       }
       if (
@@ -873,11 +859,6 @@ export function useChat() {
       )
         return;
       sessionRef.current = opened.sessionId;
-      botChatIds.current[name] = opened.sessionId;
-      viewingStoredRef.current = false;
-      setViewingStored(false);
-      setStoredTitle("");
-      setChatLookupFailed(false);
       setSessionId(opened.sessionId);
       setPrompts((current) =>
         mergePrompts(current, settledRef.current.get(opened.sessionId) ?? []),
@@ -892,11 +873,37 @@ export function useChat() {
       });
       setActionError("");
     },
-    [applySnapshot],
+    [applySnapshot, clearSession],
   );
+
+  const gatewayBase = useCallback(
+    () => credentialsRef.current?.serverUrl || serverUrl,
+    [serverUrl],
+  );
+
+  const { openStoredSession, ...history } = useSessionHistory({
+    clientRef,
+    profileRef,
+    surfaceRef,
+    sessionRef,
+    selectedRef,
+    switchGen,
+    gatewayBase,
+    setItems,
+    setSessionId,
+    setHistoryPending,
+    setViewingStored,
+    setStoredTitle,
+    setChatLookupFailed,
+    setActionError,
+    applySnapshot,
+    noteAction,
+    openProfileChat,
+  });
 
   const loadProfiles = useCallback(
     async (client: HermesClient) => {
+      const generation = switchGen.current;
       let result: { profiles: ProfileRow[] };
       try {
         result = await client.request<{ profiles: ProfileRow[] }>("profiles.list", {});
@@ -906,14 +913,21 @@ export function useChat() {
           include_sessions: false,
         });
       }
+      if (client !== clientRef.current) return;
       const rows = result.profiles ?? [];
       setProfiles(rows);
       void refreshBotPreviews(client, rows).then(() => settleNews("bots"));
-      const next =
-        rows.find((row) => row.name === profileRef.current)?.name ?? rows[0]?.name ?? "default";
-      await openProfileChat(client, next);
+      if (switchGen.current !== generation) return;
+      const current = rows.find((row) => row.name === profileRef.current);
+      const selected = selectedRef.current;
+      if (selected) {
+        if (selected.profile !== current?.name)
+          throw new FeatureError("session.resume", new Error("profile unavailable"));
+        return openStoredSession(selected);
+      }
+      await openProfileChat(client, current?.name ?? rows[0]?.name ?? "default");
     },
-    [openProfileChat, refreshBotPreviews, settleNews],
+    [openProfileChat, openStoredSession, refreshBotPreviews, settleNews],
   );
 
   const loadRoomsCapability = useCallback(
@@ -938,7 +952,7 @@ export function useChat() {
     [refreshRoomList, refreshRoomPreviews],
   );
 
-  /** The client with the chat's event handlers on it; useConnection makes it once. */
+  /** The client with the chat's event handlers, retained across socket reconnects. */
   const createClient = useCallback(() => {
     const client = new HermesClient();
     openEventStore(client, {
@@ -1074,6 +1088,9 @@ export function useChat() {
       try {
         await loadProfiles(client);
       } catch (error) {
+        if (client !== clientRef.current) return;
+        setHistoryPending(false);
+        setChatLookupFailed(true);
         noteAction(error instanceof FeatureError ? error.method : "profiles.list", error);
       }
       await loadRoomsCapability(client);
@@ -1155,7 +1172,7 @@ export function useChat() {
   }, [phase, reconnect, refreshBotPreviews, refreshRoomPreviews, status, syncProfileList]);
 
   useEffect(() => {
-    if (viewingStoredRef.current) return;
+    if (selectedRef.current) return;
     if (surface !== "bot" || transcriptOwner.current !== profile || !sessionId) return;
     const text = lastAssistantPreview(items);
     if (!text) return;
@@ -1173,9 +1190,8 @@ export function useChat() {
   }, [rememberRoomLine, roomEvents, roomId]);
 
   useEffect(() => {
-    if (surface !== "bot" || !profile || historyPending) return;
-    if (!viewingStoredRef.current) historyCache.current.set(`bot:${profile}`, items);
-    if (sessionId) historyCache.current.set(sessionId, items);
+    if (surface !== "bot" || selectedRef.current || historyPending || !sessionId) return;
+    historyCache.current.set(`bot:${profile}`, items);
   }, [historyPending, items, profile, sessionId, surface]);
 
   const selectProfile = useCallback(
@@ -1196,14 +1212,12 @@ export function useChat() {
     async (id: string) => {
       const client = clientRef.current;
       if (!client) return;
-      const generation = ++switchGen.current;
+      const generation = clearSession();
       surfaceRef.current = "room";
       setSurface("room");
       roomRef.current = id;
       setRoomId(id);
       roomCursorRef.current = 0;
-      sessionRef.current = null;
-      setSessionId(null);
       setPrompts(settledRef.current.get(id) ?? []);
       setStreaming(false);
       setIndicator(freshIndicator());
@@ -1232,7 +1246,7 @@ export function useChat() {
         noteAction("groups.log", error);
       }
     },
-    [loadRoomLog, noteAction],
+    [clearSession, loadRoomLog, noteAction],
   );
 
   const { createBot, updateBot, moveBotToGroup } = useBotActions({
@@ -1286,6 +1300,7 @@ export function useChat() {
       mode: SendMode = "send",
     ): Promise<boolean> => {
       const client = clientRef.current;
+      if (surfaceRef.current === "bot" && !sessionRef.current) return false;
       const trimmed = text.trim();
       const routed = mode === "send" ? classifySlash(trimmed) : { mode, text: trimmed };
       if (routed.mode === "queue") {
@@ -1389,6 +1404,7 @@ export function useChat() {
         }
         const id = sessionRef.current;
         if (!id) return false;
+        const generation = switchGen.current;
         try {
           const staged = await stageBot(
             (method, params) => client.request(method, params),
@@ -1396,6 +1412,7 @@ export function useChat() {
             id,
             drafts,
           );
+          if (switchGen.current !== generation) return false;
           const body = outgoingText(trimmed, staged.notes);
           if (!body) return false;
           lastPromptRef.current = body;
@@ -1606,6 +1623,23 @@ export function useChat() {
 
   /** What the chat holds of the gateway, dropped on sign-out. */
   const clearGatewayState = useCallback(() => {
+    clearSession();
+    historyCache.current.clear();
+    roomCache.current.clear();
+    settledRef.current.clear();
+    fencesRef.current.clear();
+    lastPromptRef.current = "";
+    releaseQueueRef.current = false;
+    turnRef.current = idleTurn();
+    queueRef.current = [];
+    setQueue([]);
+    setHistoryPending(false);
+    setActionError("");
+    setBotPreviews({});
+    setRoomPreviews({});
+    setCards({});
+    profileRef.current = "default";
+    setProfile("default");
     setProfiles([]);
     setRooms([]);
     setItems([]);
@@ -1618,11 +1652,9 @@ export function useChat() {
     setStreaming(false);
     tasksOpenRef.current = false;
     setTasksOpenState(false);
-    sessionRef.current = null;
-    setSessionId(null);
     roomRef.current = null;
     setRoomId(null);
-  }, []);
+  }, [clearSession]);
 
   const setDebug = useCallback(async (enabled: boolean) => {
     setDebugEnabled(enabled);
@@ -1661,11 +1693,6 @@ export function useChat() {
     setTaskProfileState(name);
     if (changed) setOwnedSessions([]);
   }, []);
-
-  const gatewayBase = useCallback(
-    () => credentialsRef.current?.serverUrl || serverUrl,
-    [serverUrl],
-  );
 
   const {
     stopSubagent,
@@ -1735,33 +1762,6 @@ export function useChat() {
     }
   }, []);
 
-  const {
-    retryChat,
-    loadHistory,
-    changeSession,
-    exportSession,
-    openStoredSession,
-    startConversation,
-    backToBotChat,
-  } = useSessionHistory({
-    clientRef,
-    profileRef,
-    surfaceRef,
-    sessionRef,
-    viewingStoredRef,
-    botChatIds,
-    gatewayBase,
-    setSessionId,
-    setHistoryPending,
-    setViewingStored,
-    setStoredTitle,
-    setChatLookupFailed,
-    setActionError,
-    applySnapshot,
-    noteAction,
-    openProfileChat,
-  });
-
   const botSettings = useBotSettings({
     clientRef,
     profileRef,
@@ -1780,13 +1780,8 @@ export function useChat() {
     chatLookupFailed,
     viewingStored,
     storedTitle,
-    retryChat,
-    loadHistory,
-    changeSession,
-    exportSession,
+    ...history,
     openStoredSession,
-    startConversation,
-    backToBotChat,
     ...botSettings,
     saveJob,
     deleteJob,
