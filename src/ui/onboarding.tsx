@@ -9,6 +9,8 @@ import { named } from "./gateways-ui";
 import { SavedConnectionCards } from "./connections-ui";
 import type { SavedConnection } from "../connections";
 
+const XMUSE_LOCAL_GATEWAY_URL = "http://127.0.0.1:9120";
+
 export function Onboarding(props: {
   t: (key: MessageKey) => string;
   locale: string;
@@ -41,6 +43,7 @@ export function Onboarding(props: {
   );
   const cloud = mode === "cloud";
   const slow = useSlowFlag(props.busy);
+  const canFillLocal = !props.busy && props.serverUrl.trim() === "" && password === "";
   // The host's sign-in still holds when the other gateway is down, so the
   // sign-in form would only ask again for a password that works.
   if (
@@ -149,18 +152,35 @@ export function Onboarding(props: {
               />
             </label>
           ) : (
-            <label>
-              {props.t("onboarding.server")}
-              <input
-                value={props.serverUrl}
-                placeholder={EXAMPLE_SERVER_URL}
-                onChange={(event) => props.setServerUrl(event.target.value)}
-                autoComplete="url"
-                spellCheck={false}
-                required
-                data-testid="onboarding-server"
-              />
-            </label>
+            <>
+              <label>
+                {props.t("onboarding.server")}
+                <input
+                  value={props.serverUrl}
+                  placeholder={EXAMPLE_SERVER_URL}
+                  onChange={(event) => props.setServerUrl(event.target.value)}
+                  autoComplete="url"
+                  spellCheck={false}
+                  required
+                  aria-describedby="onboarding-xmuse-hint"
+                  data-testid="onboarding-server"
+                />
+              </label>
+              <p className="note" id="onboarding-xmuse-hint" data-testid="xmuse-gateway-hint">
+                {props.t("onboarding.xmuseHint").replace("{url}", XMUSE_LOCAL_GATEWAY_URL)}
+              </p>
+              <button
+                className="quiet"
+                type="button"
+                data-testid="xmuse-local-gateway"
+                disabled={!canFillLocal}
+                onClick={() => {
+                  if (canFillLocal) props.setServerUrl(XMUSE_LOCAL_GATEWAY_URL);
+                }}
+              >
+                {props.t("onboarding.xmuseLocal")}
+              </button>
+            </>
           )}
           <InsecureServerNote
             t={props.t}
