@@ -9,6 +9,8 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
 
 export default defineConfig({
   plugins: [react()],
+  // Keep linked tests and their imports inside the same isolated test workspace.
+  resolve: { preserveSymlinks: process.env.VITEST === "true" },
   // The browser preview has no Tauri to ask, so the About dialog reads this.
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   clearScreen: false,
