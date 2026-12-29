@@ -268,16 +268,29 @@ describe("ci workflow for a public repository", () => {
     expect(job("attach-macos", null)).not.toMatch(/ANDROID_KEYSTORE/);
   });
 
-  it("runs only the check job on a pull request and builds installers elsewhere", () => {
+  it("triggers on main and dev pushes, version tags, pull requests and manual runs", () => {
+    expect(yaml).toContain(
+      '  push:\n    branches: [main, dev]\n    tags: ["v*"]\n  pull_request:\n  workflow_dispatch:\n',
+    );
+  });
+
+  it("only checks pull requests and builds only Android and macOS on dev pushes", () => {
     expect(job("check", "linux")).not.toMatch(/^\s{4}if:/m);
-    for (const [name, next] of [
-      ["linux", "android"],
-      ["android", "windows"],
-      ["windows", "macos"],
-      ["macos", "release"],
+    const nonPr = "github.event_name != 'pull_request'";
+    const fullBuild = `${nonPr} && !(github.event_name == 'push' && github.ref == 'refs/heads/dev')`;
+    const publish =
+      "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')";
+    for (const [name, next, condition] of [
+      ["linux", "android", fullBuild],
+      ["android", "windows", nonPr],
+      ["windows", "macos", fullBuild],
+      ["macos", "release", nonPr],
+      ["release", "attach-macos", publish],
+      ["attach-macos", null, publish],
     ]) {
-      expect(job(name, next)).toMatch(/^\s{4}if: github\.event_name != 'pull_request'$/m);
+      expect(job(name, next)).toContain(`\n    if: ${condition}\n`);
     }
+    expect(yaml).toContain(`  HERMES_RELEASE: \${{ (${publish}) && 'true' || 'false' }}\n`);
     // A cancelled run must never be a release: only pull request runs share a group.
     expect(yaml).toMatch(/cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   });
