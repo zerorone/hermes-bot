@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// `auth` is empty or `"password"` for the username form, and `"oauth"` after
 /// native PKCE. Older installs stored only the three password fields; the rest
 /// default so those blobs still load.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Login {
     pub server_url: String,
     pub username: String,
@@ -31,6 +31,10 @@ pub struct Login {
 }
 
 impl Login {
+    pub fn same_tokens(&self, other: &Self) -> bool {
+        self.access_token == other.access_token && self.refresh_token == other.refresh_token
+    }
+
     pub fn is_oauth(&self) -> bool {
         self.auth == "oauth"
     }
@@ -93,6 +97,10 @@ impl std::fmt::Debug for Login {
 }
 
 fn backend() -> String {
+    #[cfg(all(test, not(target_os = "android")))]
+    if test_keyring::LOCKED.get().is_some() {
+        return "test-keyring".into();
+    }
     if let Ok(value) = std::env::var("HERMES_BOT_SECRET_BACKEND") {
         return value;
     }
@@ -135,20 +143,16 @@ fn checked(slot: Slot<'_>) -> Result<Slot<'_>, String> {
     }
 }
 
-fn file_path(dir: &Path, slot: Slot<'_>) -> PathBuf {
+fn slot_path(dir: &Path, slot: Slot<'_>, extension: &str) -> PathBuf {
     match slot {
-        Slot::Legacy => dir.join("credentials.json"),
-        Slot::Connection(id) => dir.join("credentials").join(format!("{id}.json")),
+        Slot::Legacy => dir.join("credentials"),
+        Slot::Connection(id) => dir.join("credentials").join(id),
     }
+    .with_extension(extension)
 }
 
-/// Ciphertext path for the Android Keystore backend.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn sealed_path(dir: &Path, slot: Slot<'_>) -> PathBuf {
-    match slot {
-        Slot::Legacy => dir.join("credentials.bin"),
-        Slot::Connection(id) => dir.join("credentials").join(format!("{id}.bin")),
-    }
+fn file_path(dir: &Path, slot: Slot<'_>) -> PathBuf {
+    slot_path(dir, slot, "json")
 }
 
 #[cfg(not(any(target_os = "android", test)))]
@@ -165,12 +169,13 @@ fn save_file(dir: &Path, slot: Slot<'_>, login: &Login) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| format!("locked|{error}"))?;
     }
     let payload = serde_json::to_vec(login).map_err(|error| format!("locked|{error}"))?;
-    write_private(&path, &payload)?;
-    Ok(())
+    write_private(&path, &payload)
 }
 
 fn write_private(path: &Path, payload: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    #[cfg(test)]
+    crate::connections::tests::observe_write_lock();
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -348,14 +353,18 @@ mod windows_acl {
     }
 }
 
-fn load_file(dir: &Path, slot: Slot<'_>) -> Result<Option<Login>, String> {
-    let path = file_path(dir, slot);
-    if !path.exists() {
-        return Ok(None);
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("locked|{error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("locked|{error}")),
     }
-    let payload = fs::read(&path).map_err(|error| format!("locked|{error}"))?;
-    let login = serde_json::from_slice(&payload).map_err(|error| format!("locked|{error}"))?;
-    Ok(Some(login))
+}
+
+fn load_file(dir: &Path, slot: Slot<'_>) -> Result<Option<Login>, String> {
+    read_json(&file_path(dir, slot))
 }
 
 fn remove_file(dir: &Path, slot: Slot<'_>) -> Result<(), String> {
@@ -372,7 +381,49 @@ fn keyring_entry(slot: Slot<'_>) -> Result<keyring::Entry, String> {
 }
 
 #[cfg(all(test, not(target_os = "android")))]
-fn keyring_entry(_slot: Slot<'_>) -> Result<keyring::Entry, String> {
+pub(crate) mod test_keyring {
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    // 只有本线程显式启用的测试可访问内存替身，其他测试仍在入口阻断。
+    thread_local! {
+        pub static LOCKED: Cell<Option<bool>> = const { Cell::new(None) };
+        static ENTRIES: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub struct Entry(pub String);
+
+    pub fn reset() {
+        LOCKED.set(None);
+        ENTRIES.with_borrow_mut(BTreeMap::clear);
+    }
+
+    impl Entry {
+        pub fn set_password(&self, value: &str) -> Result<(), keyring::Error> {
+            ENTRIES.with_borrow_mut(|items| items.insert(self.0.clone(), value.into()));
+            Ok(())
+        }
+
+        pub fn get_password(&self) -> Result<String, keyring::Error> {
+            ENTRIES.with_borrow(|items| items.get(&self.0).cloned().ok_or(keyring::Error::NoEntry))
+        }
+
+        pub fn delete_credential(&self) -> Result<(), keyring::Error> {
+            ENTRIES.with_borrow_mut(|items| items.remove(&self.0));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+fn keyring_entry(slot: Slot<'_>) -> Result<test_keyring::Entry, String> {
+    if let Some(locked) = test_keyring::LOCKED.get() {
+        return if locked {
+            Err("test store unavailable".into())
+        } else {
+            Ok(test_keyring::Entry(format!("{slot:?}")))
+        };
+    }
     panic!(
         "{} backend attempted to access the system keychain during a unit test",
         backend()
@@ -441,33 +492,37 @@ fn clear_keyring(_slot: Slot<'_>) -> Result<(), String> {
 }
 
 pub fn save(dir: &Path, slot: Slot<'_>, login: &Login) -> Result<(), String> {
+    save_login(dir, slot, login, false)
+}
+
+pub fn save_login(dir: &Path, slot: Slot<'_>, login: &Login, new_slot: bool) -> Result<(), String> {
     let slot = checked(slot)?;
     match backend().as_str() {
         "file" => save_file(dir, slot, login),
         "keystore" => {
             #[cfg(target_os = "android")]
             {
-                return crate::android_keystore::save(&sealed_path(dir, slot), login);
+                return crate::android_keystore::save(&slot_path(dir, slot, "bin"), login);
             }
             #[cfg(not(target_os = "android"))]
             {
                 Err("locked|Android Keystore is only available on Android".into())
             }
         }
-        _ => match save_keyring(slot, login).and_then(|()| verify_keyring(slot, login)) {
-            Ok(()) => {
-                // A file left by an earlier fallback would otherwise outlive
-                // the secret it stood in for.
-                let _ = remove_file(dir, slot);
-                Ok(())
+        _ => {
+            let wrote = save_keyring(slot, login).is_ok();
+            if wrote && verify_keyring(slot, login).is_ok() {
+                return remove_file(dir, slot);
             }
-            Err(error) => {
-                eprintln!("hermes-bot: system keychain unavailable ({error}); storing credentials in a private file");
-                // A stale keychain entry is read before the file, so it goes.
-                let _ = clear_keyring(slot);
-                save_file(dir, slot, login)
+            // 旧槽可能仍有优先读取的副本。拒写且不能排除旧值时不得提交到文件。
+            if (!new_slot || wrote)
+                && clear_keyring(slot).is_err()
+                && !matches!(load_keyring(slot), Ok(None))
+            {
+                return Err("locked|Could not replace the saved sign-in".into());
             }
-        },
+            save_file(dir, slot, login)
+        }
     }
 }
 
@@ -478,7 +533,7 @@ pub fn load(dir: &Path, slot: Slot<'_>) -> Result<Option<Login>, String> {
         "keystore" => {
             #[cfg(target_os = "android")]
             {
-                return crate::android_keystore::load(&sealed_path(dir, slot));
+                return crate::android_keystore::load(&slot_path(dir, slot, "bin"));
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -486,7 +541,13 @@ pub fn load(dir: &Path, slot: Slot<'_>) -> Result<Option<Login>, String> {
             }
         }
         _ => match load_keyring(slot) {
-            Ok(Some(login)) => Ok(Some(login)),
+            Ok(Some(login)) => {
+                // 旧版本可能留下两个不同的登录，没有可判新旧的版本号。
+                if load_file(dir, slot)?.is_some_and(|file| file != login) {
+                    return Err("locked|Conflicting saved sign-ins".into());
+                }
+                Ok(Some(login))
+            }
             Ok(None) | Err(_) => load_file(dir, slot),
         },
     }
@@ -497,12 +558,12 @@ pub fn clear(dir: &Path, slot: Slot<'_>) -> Result<(), String> {
     match backend().as_str() {
         "file" => remove_file(dir, slot),
         #[cfg(target_os = "android")]
-        "keystore" => crate::android_keystore::clear(&sealed_path(dir, slot)),
+        "keystore" => crate::android_keystore::clear(&slot_path(dir, slot, "bin")),
         #[cfg(not(target_os = "android"))]
         "keystore" => Err("locked|Android Keystore is only available on Android".into()),
         // Attempt both removals even when the keychain is locked.
         _ => clear_keyring(slot)
-            .map_err(|error| format!("locked|{error}"))
+            .map_err(|_| "locked|Could not clear the saved sign-in".to_string())
             .and(remove_file(dir, slot)),
     }
 }
@@ -514,7 +575,7 @@ pub fn clear(dir: &Path, slot: Slot<'_>) -> Result<(), String> {
 #[cfg(desktop)]
 pub fn stored_in(dir: &Path, slot: Slot<'_>) -> Result<&'static str, String> {
     let slot = checked(slot)?;
-    if matches!(load_keyring(slot), Ok(Some(_))) {
+    if backend() != "file" && matches!(load_keyring(slot), Ok(Some(_))) {
         return Ok("keychain");
     }
     if file_path(dir, slot).exists() {

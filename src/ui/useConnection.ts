@@ -48,6 +48,8 @@ import type { Failure } from "../protocol/failure";
 import { setRelayRoute } from "../protocol/relay";
 import { hostOf as hostOfUrl } from "./app-shared";
 
+const LOGOUT_FAILURE: Failure = { code: "logout", detail: "" };
+
 export interface Credentials {
   serverUrl: string;
   username: string;
@@ -197,6 +199,15 @@ export function useConnection(deps: ConnectionDeps) {
 
   // 注销先由 Rust 清凭据并取消握手，下一身份等待本次断开完成。
   const clearing = useRef<Promise<unknown> | null>(null);
+  const logoutFailed = useRef(false);
+  const leaving = () => clearing.current !== null || logoutFailed.current;
+  const beginSignIn = (attempt: Attempt) => {
+    if (attempt.stopped() || logoutFailed.current) return false;
+    // 清除已成功，旧断开仍由 runNative 排在新拨号前，其结果不属于新登录。
+    clearing.current = null;
+    stoppedRef.current = false;
+    return true;
+  };
   const nativeId = useRef<string | undefined>(undefined);
   const nativeGateway = useRef<Promise<unknown>>(Promise.resolve());
   const runNative = useCallback(<T>(command: () => Promise<T>) => {
@@ -278,7 +289,6 @@ export function useConnection(deps: ConnectionDeps) {
           const { serverUrl, username, password } = credentials;
           if (isTauri()) {
             const { invoke } = await import("@tauri-apps/api/core");
-            await clearing.current;
             if (attempt.stopped()) return null;
             await invoke<string>("credentials_save", { serverUrl, username, password });
             if (!(await applySavedScope(attempt))) return null;
@@ -318,8 +328,13 @@ export function useConnection(deps: ConnectionDeps) {
     async (credentials?: Credentials) => {
       const attempt = begin();
       if (!attempt) return null;
-      stoppedRef.current = false;
-      return connect(attempt, credentials).finally(attempt.finish);
+      try {
+        if (clearing.current) await clearing.current;
+        if (!beginSignIn(attempt)) return attempt.stopped() ? null : LOGOUT_FAILURE;
+        return await connect(attempt, credentials);
+      } finally {
+        attempt.finish();
+      }
     },
     [begin, connect],
   );
@@ -337,14 +352,13 @@ export function useConnection(deps: ConnectionDeps) {
       if (!attempt) {
         return { code: "oauth", detail: "Sign-in is already running." };
       }
-      let recover = false;
-      stoppedRef.current = false;
       const wasChat = phaseRef.current === "chat";
-      setStatus(wasChat ? "reconnecting" : "connecting");
-      setFailure(null);
       try {
+        if (clearing.current) await clearing.current;
+        if (!beginSignIn(attempt)) return attempt.stopped() ? "cancelled" : LOGOUT_FAILURE;
+        setStatus(wasChat ? "reconnecting" : "connecting");
+        setFailure(null);
         const { invoke } = await import("@tauri-apps/api/core");
-        await clearing.current;
         if (attempt.stopped()) return "cancelled";
         const loginId = crypto.randomUUID();
         attempt.cancelCloud = () => invoke<void>("cancel_cloud_login", { loginId });
@@ -365,8 +379,7 @@ export function useConnection(deps: ConnectionDeps) {
       } catch (error) {
         if (attempt.stopped()) return "cancelled";
         const failure = connectFailure(normalizeThrown(error));
-        recover = wasChat && attempt.lost;
-        if (!recover) setStatus(wasChat ? "open" : "closed");
+        if (!wasChat || !attempt.lost) setStatus(wasChat ? "open" : "closed");
         if (failure.code === "cancelled") return "cancelled";
         if (!wasChat) {
           setFailure(failure);
@@ -377,7 +390,7 @@ export function useConnection(deps: ConnectionDeps) {
         await attempt
           .cancelCloud?.()
           .catch((error) => logRequestFailure("cancel_cloud_login", error));
-        const retry = recover && !attempt.stopped();
+        const retry = wasChat && attempt.cancelCloud && attempt.lost && !attempt.stopped();
         attempt.finish();
         if (retry) void reconnectRef.current();
       }
@@ -423,7 +436,12 @@ export function useConnection(deps: ConnectionDeps) {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const saved = isTauri() ? await readTauriStatus() : null;
+      const saved = isTauri()
+        ? await readTauriStatus().catch(() => {
+            if (!cancelled) setFailure({ code: "locked", detail: "" });
+            return null;
+          })
+        : null;
       if (cancelled) return;
       applyScope(saved?.connection_id ?? "", saved?.route ?? previewGateway());
       if (saved?.server_url) setServerUrl(saved.server_url);
@@ -519,6 +537,7 @@ export function useConnection(deps: ConnectionDeps) {
 
   const switchGateway = useCallback(
     async (id: string) => {
+      if (leaving()) return;
       try {
         await leaveGateway();
         await chooseGateway(id);
@@ -537,6 +556,7 @@ export function useConnection(deps: ConnectionDeps) {
    */
   const switchConnection = useCallback(
     async (id: string) => {
+      if (leaving()) return;
       const from = activeConnection().split("@")[0];
       try {
         await leaveGateway();
@@ -551,6 +571,7 @@ export function useConnection(deps: ConnectionDeps) {
 
   /** Open an empty sign-in form for another host; the active one stays saved. */
   const startNewConnection = useCallback(async () => {
+    if (leaving()) return;
     const from = activeConnection().split("@")[0];
     try {
       await leaveGateway();
@@ -562,6 +583,7 @@ export function useConnection(deps: ConnectionDeps) {
 
   /** Leave the sign-in form for the connection the user came from. */
   const backToConnection = useCallback(async () => {
+    if (leaving()) return;
     const target = returnConnection;
     clearReturnTo();
     if (!target) return;
@@ -601,6 +623,7 @@ export function useConnection(deps: ConnectionDeps) {
   );
 
   const logout = useCallback(async () => {
+    if (clearing.current) return;
     stoppedRef.current = true;
     owner.current = null;
     credentialsRef.current = null;
@@ -608,15 +631,25 @@ export function useConnection(deps: ConnectionDeps) {
     carryPreviewSignIn(null);
     setStatus("closed");
     setPhase("onboarding");
-    clearClient();
+    if (!logoutFailed.current) {
+      setFailure(null);
+      clearClient();
+    }
     if (isTauri()) {
-      // 即使断开先失败，后续保存也要等本次清除真正结束。
-      clearing.current ??= import("@tauri-apps/api/core")
+      logoutFailed.current = false;
+      const refused = () => {
+        if (clearing.current !== clear) return;
+        logoutFailed.current = true;
+        setFailure(LOGOUT_FAILURE);
+      };
+      const clear = import("@tauri-apps/api/core")
         .then(({ invoke }) => invoke("credentials_clear"))
-        .finally(() => {
-          clearing.current = null;
-        });
-      await Promise.all([clearing.current, disconnect()]);
+        .catch(refused);
+      clearing.current = clear;
+      await Promise.all([clear, disconnect().catch(refused)]);
+      if (clearing.current !== clear) return;
+      clearing.current = null;
+      if (!logoutFailed.current) setFailure(null);
       refreshConnections();
     }
   }, [clearClient, refreshConnections, disconnect, owner]);

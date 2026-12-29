@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use futures_util::future::{BoxFuture, WeakShared};
 use serde::{Deserialize, Serialize};
 
 use crate::secrets::{self, Login, Slot};
@@ -36,13 +37,15 @@ static LOCK: Mutex<Access> = Mutex::new(Access {
     logins: BTreeMap::new(),
 });
 
-pub type LoginLock = Arc<tokio::sync::Mutex<()>>;
+type Refresh = BoxFuture<'static, Result<Login, String>>;
+type InFlight = Mutex<Option<WeakShared<Refresh>>>;
+pub type LoginLock = Arc<InFlight>;
 const CANCELLED: &str = "cancelled|Sign-in superseded";
 
 struct Access {
     cloud: Option<String>,
     // Only live dials and HTTP calls keep a login alive across reconnects.
-    logins: BTreeMap<String, Weak<tokio::sync::Mutex<()>>>,
+    logins: BTreeMap<String, Weak<InFlight>>,
 }
 
 fn access() -> MutexGuard<'static, Access> {
@@ -209,13 +212,7 @@ fn clean_name(name: &str) -> Result<String, String> {
 }
 
 fn read(dir: &Path) -> Result<Option<Book>, String> {
-    let path = book_path(dir);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let payload = fs::read(&path).map_err(|error| format!("locked|{error}"))?;
-    let book: Book = serde_json::from_slice(&payload).map_err(|error| format!("locked|{error}"))?;
-    Ok(Some(book))
+    secrets::read_json(&book_path(dir))
 }
 
 /// Write to a temporary file and rename, so a crash never leaves half a book.
@@ -230,12 +227,8 @@ fn write(dir: &Path, book: &Book) -> Result<(), String> {
 
 /// Store a secret and read it back before anything depends on it.
 fn save_verified(dir: &Path, id: &str, login: &Login) -> Result<(), String> {
-    secrets::save(dir, Slot::Connection(id), login)?;
-    let stored = secrets::load(dir, Slot::Connection(id))?;
-    let same = stored
-        .map(|stored| serde_json::to_value(&stored).ok() == serde_json::to_value(login).ok())
-        .unwrap_or(false);
-    if same {
+    secrets::save_login(dir, Slot::Connection(id), login, true)?;
+    if secrets::load(dir, Slot::Connection(id))?.as_ref() == Some(login) {
         Ok(())
     } else {
         Err("locked|The saved sign-in could not be read back".into())
@@ -310,7 +303,11 @@ fn active_locked(dir: &Path) -> Result<Option<(Connection, Option<Login>)>, Stri
     let Some(active) = book.active().cloned() else {
         return Ok(None);
     };
-    let login = secrets::load(dir, Slot::Connection(&active.id))?;
+    let login = if active.signed_out {
+        None
+    } else {
+        secrets::load(dir, Slot::Connection(&active.id))?
+    };
     Ok(Some((active, login)))
 }
 
@@ -345,8 +342,7 @@ pub fn store_refreshed(
 ) -> Result<(), String> {
     let guard = access();
     let saved = guard.saved(dir, id, owner)?;
-    if saved.access_token != expected.access_token || saved.refresh_token != expected.refresh_token
-    {
+    if !saved.same_tokens(expected) {
         return Err(CANCELLED.into());
     }
     secrets::save(dir, Slot::Connection(id), next)
@@ -375,7 +371,9 @@ pub fn commit_login(dir: &Path, login: &Login, cloud: Option<&str>) -> Result<St
             return Err(CANCELLED.into());
         }
         access.cloud = None;
-        let id = match book.find_matching(login) {
+        let existing = book.find_matching(login);
+        let new_slot = existing.is_none();
+        let id = match existing {
             Some(id) => id,
             None => {
                 let id = new_id()?;
@@ -396,7 +394,7 @@ pub fn commit_login(dir: &Path, login: &Login, cloud: Option<&str>) -> Result<St
             }
         };
         access.logins.remove(&id);
-        secrets::save(dir, Slot::Connection(&id), login)?;
+        secrets::save_login(dir, Slot::Connection(&id), login, new_slot)?;
         let entry = book
             .get_mut(&id)
             .expect("connection was just found or added");
@@ -411,29 +409,30 @@ pub fn commit_login(dir: &Path, login: &Login, cloud: Option<&str>) -> Result<St
 /// Sign out of the active connection: its secret is removed, the connection
 /// stays in the list so the next sign-in starts with its address.
 pub fn forget_active(dir: &Path) -> Result<(), String> {
-    with_book(dir, |book, access| {
-        access.cloud = None;
-        if let Some(id) = book.active.clone() {
-            access.logins.remove(&id);
-            secrets::clear(dir, Slot::Connection(&id))?;
-            if let Some(entry) = book.get_mut(&id) {
-                entry.signed_out = true;
-            }
-        }
-        Ok(())
-    })
+    forget(dir, None)
 }
 
 /// Forget one connection's secret and keep the entry, active or not.
 pub fn disconnect(dir: &Path, id: &str) -> Result<(), String> {
-    with_book(dir, |book, access| {
-        let entry = book
-            .get_mut(id)
-            .ok_or_else(|| "invalid_connection|Unknown connection".to_string())?;
-        entry.signed_out = true;
-        access.logins.remove(id);
-        secrets::clear(dir, Slot::Connection(id))
-    })
+    forget(dir, Some(id))
+}
+
+fn forget(dir: &Path, target: Option<&str>) -> Result<(), String> {
+    let mut access = access();
+    if target.is_none() {
+        access.cloud = None;
+    }
+    let mut book = open_locked(dir)?;
+    let Some(id) = target.map(str::to_owned).or_else(|| book.active.clone()) else {
+        return Ok(());
+    };
+    let entry = book
+        .get_mut(&id)
+        .ok_or_else(|| "invalid_connection|Unknown connection".to_string())?;
+    access.logins.remove(&id);
+    // 即使钥匙串拒删，重启也不能使用残留登录。两项写入互不短路。
+    entry.signed_out = true;
+    write(dir, &book).and(secrets::clear(dir, Slot::Connection(&id)))
 }
 
 pub fn activate(dir: &Path, id: &str) -> Result<(), String> {
@@ -520,6 +519,8 @@ pub(crate) mod tests {
 
     impl Drop for Sandbox {
         fn drop(&mut self) {
+            #[cfg(not(target_os = "android"))]
+            secrets::test_keyring::reset();
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -552,6 +553,109 @@ pub(crate) mod tests {
             expires_at: 1_900_000_000,
             ..Login::default()
         }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn refused_replacement_cannot_report_success_and_reload_the_old_login() {
+        use secrets::test_keyring::LOCKED;
+        let sandbox = sandbox("refused-replacement");
+        let dir = &sandbox.dir;
+        let a = cloud("https://same.example", "first");
+        let b = cloud(&a.server_url, "second");
+        LOCKED.set(Some(false));
+        let id = remember(dir, &a).unwrap();
+        assert!(!secrets::in_fallback_file(dir, &id));
+        LOCKED.set(Some(true));
+        let result = remember(dir, &b);
+        let fallback = secrets::in_fallback_file(dir, &id);
+        let reads_b_while_locked = active_login(dir)
+            .unwrap()
+            .and_then(|(_, login)| login)
+            .is_some_and(|login| login.access_token == b.access_token);
+        LOCKED.set(Some(false));
+        let (active, loaded) = active_login(dir).unwrap().unwrap();
+        let dial = dial_login(dir);
+        assert_eq!(id, active.id);
+        let reads_a = loaded
+            .as_ref()
+            .is_some_and(|login| login.access_token == a.access_token);
+        let dials_a = dial
+            .as_ref()
+            .is_ok_and(|(_, login, _)| login.access_token == a.access_token);
+        assert!(matches!(&result, Err(error) if error.starts_with("locked|")));
+        assert!(!fallback && !reads_b_while_locked && reads_a && dials_a);
+        assert!(
+            result.is_err() || (loaded.is_some_and(|login| login.access_token == b.access_token)
+                && dial.is_ok_and(|(_, login, _)| login.access_token == b.access_token)),
+            "save succeeded: fallback={fallback}, reads_b_while_locked={reads_b_while_locked}, reads_a={reads_a}, dials_a={dials_a}"
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn missing_keychain_keeps_the_private_file_fallback() {
+        use secrets::test_keyring::LOCKED;
+        let sandbox = sandbox("missing-keychain");
+        let dir = &sandbox.dir;
+        let login = password("https://missing.example", "user", "fixture");
+        LOCKED.set(Some(true));
+        let id = remember(dir, &login).unwrap();
+        assert!(secrets::in_fallback_file(dir, &id));
+        assert!(dial_login(dir).unwrap().1.password == login.password);
+        let next = password(&login.server_url, &login.username, "replacement");
+        // 旧版也能留下相同的文件和被锁的旧副本。仅凭文件不能认定旧槽为空。
+        assert!(remember(dir, &next).unwrap_err().starts_with("locked|"));
+        assert!(dial_login(dir).unwrap().1.password == login.password);
+        LOCKED.set(Some(false));
+        assert!(dial_login(dir).unwrap().1.password == login.password);
+        assert_eq!(remember(dir, &next).unwrap(), id);
+        assert!(dial_login(dir).unwrap().1.password == next.password);
+        assert!(!secrets::in_fallback_file(dir, &id));
+        forget_active(dir).unwrap();
+        assert!(!secrets::in_fallback_file(dir, &id));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_private_file_cannot_prove_that_the_locked_keychain_is_empty() {
+        use secrets::test_keyring::LOCKED;
+        let sandbox = sandbox("locked-with-file");
+        let dir = &sandbox.dir;
+        LOCKED.set(Some(false));
+        let first = password("https://missing.example", "user", "earlier");
+        let id = remember(dir, &first).unwrap();
+        LOCKED.set(None);
+        let file = password(&first.server_url, &first.username, "fixture");
+        assert_eq!(remember(dir, &file).unwrap(), id);
+        LOCKED.set(Some(true));
+        assert!(dial_login(dir).unwrap().1.password == file.password);
+        let next = password(&first.server_url, &first.username, "replacement");
+        assert!(remember(dir, &next).unwrap_err().starts_with("locked|"));
+        assert!(dial_login(dir).unwrap().1.password == file.password);
+        LOCKED.set(Some(false));
+        assert!(matches!(dial_login(dir), Err(error) if error.starts_with("locked|")));
+        LOCKED.set(None);
+        secrets::clear(dir, Slot::Connection(&id)).unwrap();
+        LOCKED.set(Some(false));
+        assert!(
+            secrets::load(dir, Slot::Connection(&id))
+                .unwrap()
+                .unwrap()
+                .password
+                == first.password
+        );
+    }
+
+    #[test]
+    fn a_book_write_failure_still_attempts_physical_logout() {
+        let sandbox = sandbox("book-write-refused");
+        let dir = &sandbox.dir;
+        let id = remember(dir, &cloud("https://a.example", "first")).unwrap();
+        fs::create_dir(dir.join(format!("{FILE_NAME}.tmp"))).unwrap();
+        assert!(forget_active(dir).unwrap_err().starts_with("locked|"));
+        assert!(secrets::load(dir, Slot::Connection(&id)).unwrap().is_none());
+        assert!(dial_login(dir).is_err());
     }
 
     #[test]
@@ -593,6 +697,63 @@ pub(crate) mod tests {
             commit_login(dir, &late, Some("new")).unwrap_err(),
             CANCELLED
         );
+    }
+
+    thread_local! {
+        static WRITE_LOCKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn observe_write_lock() {
+        WRITE_LOCKED.set(Some(matches!(
+            LOCK.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )));
+    }
+
+    #[test]
+    fn refresh_holds_the_book_lock_through_the_file_write() {
+        let sandbox = sandbox("refresh-write-lock");
+        let dir = &sandbox.dir;
+        let a = cloud("https://a.example", "initial");
+        let id = remember(dir, &a).unwrap();
+        let (_, saved, owner) = dial_login(dir).unwrap();
+        WRITE_LOCKED.take();
+
+        // 负对照：读锁随 saved_login 返回而释放，直接写回同一份测试数据。
+        let current = saved_login(dir, &id, &owner).unwrap();
+        secrets::save(dir, Slot::Connection(&id), &current).unwrap();
+        assert_eq!(WRITE_LOCKED.take(), Some(false));
+
+        let next = cloud(&a.server_url, "rotated");
+        store_refreshed(dir, &id, &owner, &saved, &next).unwrap();
+        assert_eq!(WRITE_LOCKED.take(), Some(true));
+        assert!(dial_login(dir).unwrap().1.access_token == next.access_token);
+        let expired = Login {
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_at: 0,
+            ..next.clone()
+        };
+        store_refreshed(dir, &id, &owner, &next, &expired).unwrap();
+        assert_eq!(WRITE_LOCKED.take(), Some(true));
+        assert!(!active_login(dir).unwrap().unwrap().1.unwrap().has_session());
+    }
+
+    #[test]
+    fn a_single_inflight_owner_survives_dialing_b_and_returning_to_a() {
+        let sandbox = sandbox("one-owner");
+        let dir = &sandbox.dir;
+        let a = cloud("https://a.example", "initial");
+        let id = remember(dir, &a).unwrap();
+        let (_, saved, owner) = dial_login(dir).unwrap();
+        let b = remember(dir, &cloud("https://b.example", "other")).unwrap();
+        assert_eq!(dial_login(dir).unwrap().0, b);
+        activate(dir, &id).unwrap();
+        let (_, _, resumed) = dial_login(dir).unwrap();
+        let next = cloud(&a.server_url, "rotated");
+        store_refreshed(dir, &id, &owner, &saved, &next).unwrap();
+        assert!(saved_login(dir, &id, &resumed).unwrap().access_token == next.access_token);
+        assert!(dial_login(dir).unwrap().1.access_token == next.access_token);
     }
 
     #[test]

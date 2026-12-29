@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -46,11 +46,6 @@ struct Session {
 }
 
 impl Session {
-    fn matches(&self, saved: &Login) -> bool {
-        self.login.access_token == saved.access_token
-            && self.login.refresh_token == saved.refresh_token
-    }
-
     fn new(
         generation: u64,
         connection: String,
@@ -724,21 +719,44 @@ impl Gateway {
     }
 
     async fn authenticate(&self, session: &Session) -> Result<Login, String> {
+        // 只有等待者持有请求，完成或全部取消后，下一次 401 可以重新尝试。
+        let request = {
+            let mut flight = session
+                .reauth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pending = flight
+                .as_ref()
+                .and_then(|weak| weak.upgrade())
+                .filter(|f| f.peek().is_none());
+            pending.unwrap_or_else(|| {
+                let gateway = self.clone();
+                let source = session.clone();
+                let request = async move { gateway.authenticate_once(&source).await }
+                    .boxed()
+                    .shared();
+                *flight = request.downgrade();
+                request
+            })
+        };
+        let mut next = request.await?;
+        next.relay.clone_from(&session.login.relay);
+        Ok(next)
+    }
+
+    async fn authenticate_once(&self, session: &Session) -> Result<Login, String> {
         if !session.login.is_oauth() {
             login_password(&session.client, &session.login).await?;
             return Ok(session.login.clone());
         }
-        // 换链不换凭据，拨号和 HTTP 401 在同一把锁内消费刷新令牌。
-        let _guard = session.reauth.lock().await;
-        let mut saved =
+        let saved =
             connections::saved_login(&self.secrets_dir, &session.connection, &session.reauth)?;
-        if session.matches(&saved) {
+        if session.login.same_tokens(&saved) {
             return self.refresh_stored(session).await;
         }
         if !saved.has_session() {
             return Err("unauthorized|Sign in first".into());
         }
-        saved.relay.clone_from(&session.login.relay);
         Ok(saved)
     }
 
@@ -752,24 +770,25 @@ impl Gateway {
 
     async fn reauthenticate(&self, rejected: &Session) -> Result<Login, String> {
         // 旧请求只能用本代的刷新结果重试，不能带上同一槽位的另一次登录。
-        let _guard = rejected.reauth.lock().await;
         let current = self.current_login(rejected).await?;
         if !current.has_session() {
             return Err("unauthorized|Sign in first".into());
         }
-        if !rejected.matches(&current) {
+        if !rejected.login.same_tokens(&current) {
             return Ok(current);
         }
-        if current.is_oauth() {
-            self.refresh_stored(rejected).await?;
+        let next = self.authenticate(rejected).await?;
+        let current = self.current_login(rejected).await?;
+        Ok(if rejected.login.same_tokens(&current) {
+            next
         } else {
-            login_password(&rejected.client, &current).await?;
-        }
-        self.current_login(rejected).await
+            current
+        })
     }
 
     async fn store_refreshed(&self, session: &Session, next: &Login) -> Result<(), String> {
         // 切换后仍归原槽位。注销或重新登录已经改变该槽位时，不能复活旧凭据。
+        let mut state = self.state.lock().await;
         connections::store_refreshed(
             &self.secrets_dir,
             &session.connection,
@@ -777,7 +796,6 @@ impl Gateway {
             &session.login,
             next,
         )?;
-        let mut state = self.state.lock().await;
         if let Some(current) = state
             .session
             .as_mut()
@@ -1719,6 +1737,34 @@ mod tests {
         .into_login(format!("http://{}", listener.local_addr().unwrap()))
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn denied_logout_must_not_restore_the_old_session_after_unlock() {
+        use secrets::test_keyring::LOCKED;
+        let sandbox = connections::tests::sandbox("logout-denied");
+        let dir = &sandbox.dir;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = Gateway::new(Arc::new(DebugLog::open(dir)), dir.clone());
+        LOCKED.set(Some(false));
+        let first = oauth_login(&listener, "first");
+        let id = connections::remember(dir, &first).unwrap();
+        assert!(connections::dial_login(dir).unwrap().1.has_session());
+        LOCKED.set(Some(true));
+        assert!(gateway.logout().await.unwrap_err().starts_with("locked|"));
+        LOCKED.set(Some(false));
+        let (entry, login) = connections::active_login(dir).unwrap().unwrap();
+        assert_eq!(entry.id, id);
+        let restored = login.is_some_and(|login| login.has_session());
+        let dialable = connections::dial_login(dir).is_ok();
+        gateway.logout().await.unwrap();
+        assert!(connections::active_login(dir).unwrap().unwrap().1.is_none());
+        assert!(secrets::load(dir, Slot::Connection(&id)).unwrap().is_none());
+        assert!(
+            !restored && !dialable,
+            "refused clear restored={restored}, dialable={dialable}; retry cleared the slot"
+        );
+    }
+
     #[tokio::test]
     async fn late_cloud_commit_must_not_redirect_the_next_dial() {
         let sandbox = crate::connections::tests::sandbox("late-cloud-login");
@@ -1821,6 +1867,102 @@ mod tests {
             }
             assert!(gateway.signed_in().await.unwrap().login.access_token == "b-new");
             gateway.disconnect(Some("b")).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lone_http_refresh_still_belongs_to_a_after_dialing_b() {
+        let sandbox = connections::tests::sandbox("lone-refresh");
+        let dir = &sandbox.dir;
+        let gateway = Gateway::new(Arc::new(DebugLog::open(dir)), dir.clone());
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            let id = connections::remember(dir, &oauth_login(&a, "first")).unwrap();
+            let (_a, _) = upgrade(connect_peer(&gateway, Some("a"), &a).await).await;
+            // 不保留 signed_in() 的副本，断开后只有未完成的 HTTP 请求还持有 A。
+            let (mut pending, http) = start_refresh(&gateway, &a).await;
+            gateway.disconnect(Some("a")).await;
+            let other = oauth_login(&b, "second");
+            connections::remember(dir, &other).unwrap();
+            let (_b, _) = upgrade(connect_peer(&gateway, Some("b"), &b).await).await;
+            let rotated = oauth_login(&a, "rotated");
+            let body = serde_json::json!({
+                "access_token": rotated.access_token,
+                "refresh_token": rotated.refresh_token,
+                "expires_at": rotated.expires_at,
+                "provider": rotated.provider,
+            })
+            .to_string();
+            respond(&mut pending, "200 OK", &body).await;
+            assert!(http.await.unwrap().is_err());
+            assert!(gateway.signed_in().await.unwrap().login.access_token == other.access_token);
+            gateway.disconnect(Some("b")).await;
+            connections::activate(dir, &id).unwrap();
+            let (_again, _) = upgrade(connect_peer(&gateway, Some("back"), &a).await).await;
+            let back = gateway.signed_in().await.unwrap();
+            assert!(back.login.access_token == rotated.access_token);
+            assert!(back.login.refresh_token == rotated.refresh_token);
+            gateway.disconnect(Some("back")).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_401s_share_a_failed_refresh_but_a_later_request_can_retry() {
+        let sandbox = connections::tests::sandbox("shared-503");
+        let dir = &sandbox.dir;
+        let gateway = Gateway::new(Arc::new(DebugLog::open(dir)), dir.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        connections::remember(dir, &oauth_login(&listener, "shared")).unwrap();
+        timeout(Duration::from_secs(5), async {
+            let (_peer, _events) = upgrade(connect_peer(&gateway, Some("a"), &listener).await).await;
+            let (mut refresh, first) = start_refresh(&gateway, &listener).await;
+            let session = gateway.signed_in().await.unwrap();
+            let client = &session.client;
+            let path = "/api/model/options";
+            let (response, ()) = tokio::join!(
+                send_api(client, &session.login, reqwest::Method::GET, path, None),
+                async {
+                    let (mut api, _) = listener.accept().await.unwrap();
+                    assert!(read_headers(&mut api).await.starts_with("GET /api/model/options "));
+                    respond(&mut api, "401 Unauthorized", "{}").await;
+                }
+            );
+            let response = response.unwrap();
+            assert_eq!(response.status(), 401);
+            let second = gateway.retry_unauthorized(&session, response, |fresh| async move {
+                send_api(client, &fresh, reqwest::Method::GET, path, None).await
+            });
+            tokio::pin!(second);
+            // 第二次 401 已进入实际重认证等待，再允许第一个刷新返回。
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let unavailable = "503 Service Unavailable";
+            respond(&mut refresh, unavailable, "{}").await;
+            let mut requests = 1;
+            let result = tokio::select! {
+                result = &mut second => result,
+                peer = listener.accept() => {
+                    let (mut repeated, _) = peer.unwrap();
+                    // accept 可能先于请求头写出就绪，读头时要继续驱动客户端。
+                    let (result, ()) = tokio::join!(second, async {
+                        assert!(read_headers(&mut repeated).await.starts_with("POST /auth/native/refresh "));
+                        requests += 1;
+                        respond(&mut repeated, unavailable, "{}").await;
+                    });
+                    result
+                }
+            };
+            assert_eq!(first.await.unwrap().unwrap_err(), "http|HTTP 503");
+            assert_eq!(result.unwrap_err(), "http|HTTP 503");
+            let (mut retry, later) = start_refresh(&gateway, &listener).await;
+            respond(&mut retry, unavailable, "{}").await;
+            assert_eq!(later.await.unwrap().unwrap_err(), "http|HTTP 503");
+            gateway.disconnect(Some("a")).await;
+            assert_eq!(requests, 1, "refresh POSTs for two overlapping 401s");
         })
         .await
         .unwrap();

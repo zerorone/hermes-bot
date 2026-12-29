@@ -791,6 +791,160 @@ describe("useChat against the mock gateway", () => {
     expect(chat().queue.map((item) => item.text)).toEqual(["default only"]);
   });
 
+  async function twoRooms() {
+    await signIn();
+    const a = chat().rooms[0]!.room_id;
+    await run((chat) => chat.createRoom("Other room", ["default", "pesquisa"]));
+    const b = chat().roomId!;
+    expect(b).toBeTruthy();
+    expect(b).not.toBe(a);
+    expect(chat().roomEvents).toEqual([]);
+    return { a, b };
+  }
+
+  it.each([
+    ["groups.log", "success"],
+    ["groups.log", "refusal"],
+    ["groups.send", "success"],
+    ["groups.send", "refusal"],
+  ])("isolates a late %s %s after switching rooms", async (target, outcome) => {
+    const { a, b } = await twoRooms();
+    const loading = target === "groups.log";
+    if (!loading) await run((chat) => chat.selectRoom(a));
+    const original = HermesClient.prototype.request;
+    let intercepted = false;
+    const request = vi.spyOn(HermesClient.prototype, "request").mockImplementation(async function (
+      this: HermesClient,
+      method,
+      params,
+      timeout,
+    ) {
+      if (
+        intercepted ||
+        method !== target ||
+        params?.room_id !== a ||
+        (loading && params.limit !== 200)
+      )
+        return original.call(this, method, params, timeout);
+      intercepted = true;
+      const result =
+        outcome === "success" ? await original.call(this, method, params, timeout) : undefined;
+      await chat().selectRoom(b);
+      chat().noteAction("current", new Error("keep this"));
+      if (outcome === "refusal") throw new RpcError({ code: 4114, message: "room not found" });
+      return result;
+    });
+    try {
+      if (loading) await run((chat) => chat.selectRoom(a));
+      else {
+        const sent = await run((chat) => chat.send("only for the first room"));
+        expect(sent).toBe(outcome === "success");
+        if (sent)
+          expect(mock.state.calls.filter((call) => call.method === "groups.send")).toMatchObject([
+            { params: { room_id: a } },
+          ]);
+      }
+      expect(intercepted).toBe(true);
+      expect(chat().roomId).toBe(b);
+      expect(chat().historyPending).toBe(false);
+      expect(chat().roomEvents).toHaveLength(0);
+      expect(chat().actionError).toContain("keep this");
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("does not dispatch a group message after switching during attachment staging", async () => {
+    const { a, b } = await twoRooms();
+    await run((chat) => chat.selectRoom(a));
+    const original = staging.stageRoom;
+    const stage = vi.spyOn(staging, "stageRoom").mockImplementationOnce(async (...args) => {
+      const result = await original(...args);
+      expect(result.notes).toHaveLength(1);
+      await chat().selectRoom(b);
+      chat().noteAction("current", new Error("keep this"));
+      return result;
+    });
+    try {
+      const url = "https://example.test/room";
+      const sent = await run((chat) =>
+        chat.send("still staging", [
+          { id: "link", kind: "url", name: url, url, mime: "", size: 0, progress: 100, error: "" },
+        ]),
+      );
+      expect(chat().roomId).toBe(b);
+      expect(mock.state.calls.filter((call) => call.method === "groups.send")).toHaveLength(0);
+      expect(sent).toBe(false);
+      expect(chat().roomEvents).toHaveLength(0);
+      expect(chat().actionError).toContain("keep this");
+    } finally {
+      stage.mockRestore();
+    }
+  });
+
+  it.each(["current", "switched"])(
+    "reports group upload failure only to the owner (%s)",
+    async (end) => {
+      const { a, b } = await twoRooms();
+      await run((chat) => chat.selectRoom(a));
+      const original = staging.stageRoom;
+      let refused = false;
+      const stage = vi.spyOn(staging, "stageRoom").mockImplementationOnce(async (...args) => {
+        try {
+          return await original(...args);
+        } catch (error) {
+          expect(error).toMatchObject({ code: -32601 });
+          refused = true;
+          if (end === "switched") {
+            await chat().selectRoom(b);
+            chat().noteAction("current", new Error("keep this"));
+          }
+          throw error;
+        }
+      });
+      try {
+        const sent = await run((chat) =>
+          chat.send("room attachment", [
+            { ...file, uploadedPath: undefined, bytes: new TextEncoder().encode("notes\n") },
+          ]),
+        );
+        expect(refused).toBe(true);
+        expect(sent).toBe(false);
+        expect(mock.state.calls.filter((call) => call.method === "groups.send")).toHaveLength(0);
+        expect(chat().roomId).toBe(end === "switched" ? b : a);
+        expect(chat().actionError).toContain(end === "switched" ? "keep this" : "groups.send");
+      } finally {
+        stage.mockRestore();
+      }
+    },
+  );
+
+  it.each(["groups.log", "groups.send"])(
+    "reports a current %s refusal in the same room",
+    async (target) => {
+      await signIn();
+      const a = chat().rooms[0]!.room_id;
+      if (target === "groups.send") await run((chat) => chat.selectRoom(a));
+      const original = HermesClient.prototype.request;
+      const request = vi
+        .spyOn(HermesClient.prototype, "request")
+        .mockImplementation(async function (this: HermesClient, method, ...args) {
+          if (method === target) throw new RpcError({ code: 4114, message: "room not found" });
+          return original.call(this, method, ...args);
+        });
+      try {
+        if (target === "groups.log") await run((chat) => chat.selectRoom(a));
+        else expect(await run((chat) => chat.send("current message"))).toBe(false);
+        expect(chat().roomId).toBe(a);
+        expect(chat().historyPending).toBe(false);
+        expect(chat().actionError).toContain(target);
+        expect(chat().actionError).toContain("4114");
+      } finally {
+        request.mockRestore();
+      }
+    },
+  );
+
   it("opens a room and returns to a bot", async () => {
     await signIn();
     await waitFor((chat) => chat.rooms.length > 0, "the room list");
@@ -1120,6 +1274,38 @@ describe("useChat against the mock gateway", () => {
       "the queued reply in the original chat",
     );
     expect(chat().queue).toEqual([]);
+  });
+
+  it("does not deliver a stale creation refusal to the current record", async () => {
+    await signIn();
+    const next = await oldQuote();
+    const original = HermesClient.prototype.request;
+    let refused = false;
+    const request = vi
+      .spyOn(HermesClient.prototype, "request")
+      .mockImplementationOnce(async function (this: HermesClient, ...args) {
+        try {
+          return await original.apply(this, args);
+        } catch (error) {
+          expect(error).toMatchObject({ code: 4062 });
+          refused = true;
+          await chat().openStoredSession(next);
+          chat().noteAction("current", new Error("keep this"));
+          throw error;
+        }
+      });
+    try {
+      await run((chat) =>
+        chat
+          .startConversation("Bot Chat")
+          .catch((error: unknown) => chat.noteAction("session.create", error)),
+      );
+      expect(refused).toBe(true);
+      expect(chat().sessionId).toBe(next.id);
+      expect(chat().actionError).toContain("keep this");
+    } finally {
+      request.mockRestore();
+    }
   });
 
   it("finishes an outstanding resume when creating another conversation fails", async () => {

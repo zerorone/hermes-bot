@@ -199,12 +199,22 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
       const generation = switchGen.current;
       const name = profileRef.current;
       const label = title.trim();
-      const created = await client.request<HistorySnapshot>("session.create", {
-        profile: name,
-        title: label,
-        source: "gui",
-      });
-      if (switchGen.current !== generation || surfaceRef.current !== "bot") return;
+      const isCurrent = () =>
+        clientRef.current === client &&
+        switchGen.current === generation &&
+        surfaceRef.current === "bot";
+      let created: HistorySnapshot;
+      try {
+        created = await client.request<HistorySnapshot>("session.create", {
+          profile: name,
+          title: label,
+          source: "gui",
+        });
+      } catch (error) {
+        if (isCurrent()) throw error;
+        return;
+      }
+      if (!isCurrent()) return;
       const id = requireSessionId("session.create", createdSessionId(created));
       if (!created.session_id) return openStoredSession({ id, title: label, botChat: false });
       // A failed create must leave an outstanding resume free to finish.

@@ -330,6 +330,45 @@ describe("App against the mock gateway", () => {
     );
   });
 
+  it("keeps the active quote and unsent draft across a reconnect", async () => {
+    await demoSignIn();
+    await click(get("reply"));
+    await waitFor(() => find("quote-bar") !== null, "the quote bar");
+    await type(get("composer") as HTMLTextAreaElement, "keep draft");
+    const start = mock.state.calls.length;
+    try {
+      await act(async () => {
+        await fetch(`${ORIGIN}/mock/hold`, { method: "POST" });
+        await fetch(`${ORIGIN}/mock/drop`, { method: "POST" });
+      });
+      await waitFor(
+        () =>
+          mock.state.calls.slice(start).some((c) => c.method === "session.events.since") &&
+          (get("composer") as HTMLTextAreaElement).disabled,
+        "the held replay",
+        8000,
+      );
+    } finally {
+      await act(async () => {
+        await fetch(`${ORIGIN}/mock/release`, { method: "POST" });
+      });
+    }
+    await waitFor(
+      () => {
+        const el = find("composer") as HTMLTextAreaElement | null;
+        return (
+          mock.state.calls.slice(start).some((c) => c.method === "groups.capabilities") &&
+          el !== null &&
+          !el.disabled
+        );
+      },
+      "the reconnect",
+      8000,
+    );
+    expect(find("quote-bar")).not.toBeNull();
+    expect((get("composer") as HTMLTextAreaElement).value).toBe("keep draft");
+  });
+
   async function openNotebookFiles() {
     await click(get("panel-toggle"));
     await waitFor(() => find("history-list") !== null, "the conversation list");
@@ -340,6 +379,48 @@ describe("App against the mock gateway", () => {
     await click(get("session-s-files").querySelector("button")!);
     await waitFor(() => find("history-back") !== null, "the stored conversation");
   }
+
+  it.each([
+    {
+      label: "signing out and back into default",
+      leave: async () => {
+        await click(get("account-menu"));
+        await click(get("logout"));
+        const confirm = find("confirm-logout");
+        if (confirm) await submit(confirm);
+        await waitFor(() => find("onboarding-server") !== null, "sign-out");
+        await demoSignIn();
+      },
+    },
+    {
+      label: "switching to a stored conversation",
+      leave: openNotebookFiles,
+    },
+  ])("clears the active quote after $label", async ({ leave }) => {
+    await demoSignIn();
+    await click(get("reply"));
+    await waitFor(() => find("quote-bar") !== null, "the quote bar");
+    await leave();
+    expect(find("quote-bar")).toBeNull();
+    await waitFor(() => {
+      const el = find("composer") as HTMLTextAreaElement | null;
+      return el !== null && !el.disabled;
+    }, "the composer to enable");
+    const composer = get("composer") as HTMLTextAreaElement;
+    await type(composer, "fresh message");
+    await submit(composer.form!);
+    await waitFor(
+      () => mock.state.calls.some((c) => c.method === "prompt.submit"),
+      "the prompt submit",
+    );
+    expect(mock.state.calls.find((c) => c.method === "prompt.submit")?.params.text).toBe(
+      "fresh message",
+    );
+    await waitFor(
+      () => (find("composer") as HTMLTextAreaElement | null)?.value === "",
+      "the draft to clear",
+    );
+  });
 
   async function attachUrl(url: string) {
     await click(get("attach-open"));

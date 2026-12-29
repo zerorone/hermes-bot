@@ -152,11 +152,12 @@ export function App() {
   const jumpRoom = useRef<() => void>(() => undefined);
   const dropAttach = useRef<(files: File[]) => void>(() => undefined);
   const [dropping, setDropping] = useState(false);
+  const viewKey = [chat.identityEpoch, chat.surface, chat.profile, chat.roomId].join("\0");
   const activeView = useRef("");
-  activeView.current = [chat.surface, chat.profile, chat.sessionId, chat.roomId].join("\0");
+  activeView.current = [viewKey, chat.sessionId].join("\0");
   useEffect(() => {
     setQuote(null);
-  }, [chat.profile, chat.roomId, chat.surface]);
+  }, [viewKey, chat.phase, chat.selectedRecordId]);
   const [roomDialog, setRoomDialog] = useState(false);
   const activeProfile = chat.profiles.find((profile) => profile.name === chat.profile);
   const disconnected = chat.status !== "open" && chat.status !== "idle";
@@ -378,7 +379,16 @@ export function App() {
   }
 
   if (chat.phase === "onboarding") {
-    return (
+    return chat.failure?.code === "logout" ? (
+      <main className="boot" role="alert">
+        {chrome}
+        <strong>{t("nav.logout")}</strong>
+        <p>{t("error.locked")}</p>
+        <button type="button" onClick={() => void chat.logout()}>
+          {t("live.retry")}
+        </button>
+      </main>
+    ) : (
       <>
         {chrome}
         <Onboarding
@@ -771,6 +781,7 @@ export function App() {
                 <div className="document-dock">
                   {documentOpen ? <LatestReply text={latestReply} /> : null}
                   <Composer
+                    key={chat.identityEpoch}
                     t={t}
                     streaming={chat.surface === "bot" && chat.streaming}
                     disabled={

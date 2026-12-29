@@ -190,6 +190,7 @@ function readDebugFlag(): boolean {
 }
 
 export function useChat() {
+  const [identityEpoch, setIdentityEpoch] = useState(0);
   const profileRef = useRef("default");
   const sessionRef = useRef<string | null>(null);
   const surfaceRef = useRef<Surface>("bot");
@@ -319,6 +320,10 @@ export function useChat() {
   const historyCache = useRef(new Map<string, TimelineItem[]>());
   const roomCache = useRef(new Map<string, RoomLogEvent[]>());
   const switchGen = useRef(0);
+  const ownsView =
+    (client: HermesClient, generation = switchGen.current) =>
+    () =>
+      client === clientRef.current && switchGen.current === generation;
   profilesRef.current = profiles;
   roomsRef.current = rooms;
 
@@ -427,6 +432,7 @@ export function useChat() {
   }, []);
 
   const loadRoomLog = useCallback(async (client: HermesClient, id: string, since: number) => {
+    const isCurrent = ownsView(client);
     const page = await client.request<{ events?: RoomLogEvent[]; latest_seq?: number }>(
       "groups.log",
       {
@@ -436,7 +442,7 @@ export function useChat() {
       },
     );
     const incoming = page.events ?? [];
-    if (roomRef.current !== id || surfaceRef.current !== "room") return;
+    if (!isCurrent() || roomRef.current !== id || surfaceRef.current !== "room") return;
     setRoomEvents((current) => {
       const base = since === 0 ? current.filter((event) => event.pending) : current;
       return mergeRoomEvents(base, incoming);
@@ -910,8 +916,7 @@ export function useChat() {
 
   const loadProfiles = useCallback(
     async (client: HermesClient) => {
-      const generation = switchGen.current;
-      const isCurrent = () => client === clientRef.current && switchGen.current === generation;
+      const isCurrent = ownsView(client);
       let rows: ProfileRow[];
       try {
         const result = await client.request<{ profiles: ProfileRow[] }>("profiles.list", {});
@@ -1230,7 +1235,7 @@ export function useChat() {
     async (id: string) => {
       const client = clientRef.current;
       if (!client) return;
-      const generation = clearSession();
+      const isCurrent = ownsView(client, clearSession());
       surfaceRef.current = "room";
       setSurface("room");
       roomRef.current = id;
@@ -1240,13 +1245,8 @@ export function useChat() {
       setStreaming(false);
       setIndicator(freshIndicator());
       const cached = roomCache.current.get(id);
-      if (cached) {
-        setRoomEvents(cached);
-        setHistoryPending(false);
-      } else {
-        setRoomEvents([]);
-        setHistoryPending(true);
-      }
+      setRoomEvents(cached ?? []);
+      setHistoryPending(!cached);
       setDrawerOpen(false);
       setRoomPreviews((current) => {
         const prev = current[id];
@@ -1255,13 +1255,13 @@ export function useChat() {
       });
       try {
         await client.request("groups.state", { room_id: id });
-        if (switchGen.current !== generation || roomRef.current !== id) return;
+        if (!isCurrent()) return;
         await loadRoomLog(client, id, 0);
-        if (switchGen.current === generation && roomRef.current === id) setHistoryPending(false);
-        setActionError("");
+        if (isCurrent()) setActionError("");
       } catch (error) {
-        if (switchGen.current === generation) setHistoryPending(false);
-        noteAction("groups.log", error);
+        if (isCurrent()) noteAction("groups.log", error);
+      } finally {
+        if (isCurrent()) setHistoryPending(false);
       }
     },
     [clearSession, loadRoomLog, noteAction],
@@ -1324,6 +1324,7 @@ export function useChat() {
       const inRoom = surfaceRef.current === "room";
       const id = inRoom ? roomRef.current : sessionRef.current;
       if (!client || !id) return false;
+      const isCurrent = ownsView(client, generation);
       const trimmed = text.trim();
       if (!trimmed && drafts.length === 0) return false;
       const routed = mode === "send" ? classifySlash(trimmed) : { mode, text: trimmed };
@@ -1334,7 +1335,7 @@ export function useChat() {
       }
       if (routed.mode === "stop-send") {
         await interruptRef.current();
-        if (switchGen.current !== generation) return false;
+        if (!isCurrent()) return false;
         return sendRef.current(routed.text, drafts, "send");
       }
       if (sendingRef.current) return false;
@@ -1359,16 +1360,17 @@ export function useChat() {
           try {
             onSubmit();
             await client.request(method, params);
-            setActionError("");
+            if (isCurrent()) setActionError("");
             return true;
           } catch (error) {
+            if (!isCurrent()) return false;
             if (method === "slash.exec") {
               try {
                 await client.request("command.dispatch", params);
-                setActionError("");
+                if (isCurrent()) setActionError("");
                 return true;
               } catch (retryError) {
-                noteAction("command.dispatch", retryError);
+                if (isCurrent()) noteAction("command.dispatch", retryError);
                 return false;
               }
             }
@@ -1376,14 +1378,15 @@ export function useChat() {
             return false;
           }
         }
+        const upload: Parameters<typeof stageRoom>[0] = (method, params) => {
+          if (!isCurrent()) throw new Error("cancelled");
+          return client.request(method, params);
+        };
         if (inRoom) {
           const eventId = crypto.randomUUID();
           try {
-            const staged = await stageRoom(
-              (method, params) => client.request(method, params),
-              id,
-              drafts,
-            );
+            const staged = await stageRoom(upload, id, drafts);
+            if (!isCurrent()) return false;
             const body =
               outgoingText(trimmed, staged.notes) ||
               drafts[0]?.name ||
@@ -1403,7 +1406,7 @@ export function useChat() {
             ]);
             const room = roomsRef.current.find((item) => item.room_id === id);
             void stageRoomMembers(
-              (method, params) => client.request(method, params),
+              upload,
               (room?.members ?? []).map((member) => ({
                 profile: member.profile,
                 sessionId: sessionForProfile(member.profile),
@@ -1414,24 +1417,20 @@ export function useChat() {
               "groups.send",
               roomSendParams(id, body, eventId, staged.manifest),
             );
+            if (!isCurrent()) return true;
             if (sent.event)
               setRoomEvents((current) => mergeRoomEvents(current, [sent.event as RoomLogEvent]));
             setActionError("");
             return true;
           } catch (error) {
-            noteAction("groups.send", error);
+            if (isCurrent()) noteAction("groups.send", error);
             return false;
           }
         }
         lastPromptRef.current = null;
         try {
-          const staged = await stageBot(
-            (method, params) => client.request(method, params),
-            profileRef.current,
-            id,
-            drafts,
-          );
-          if (switchGen.current !== generation) return false;
+          const staged = await stageBot(upload, profileRef.current, id, drafts);
+          if (!isCurrent()) return false;
           const body = outgoingText(trimmed, staged.notes);
           if (!body) return false;
           lastPromptRef.current = { generation, text: body };
@@ -1468,10 +1467,10 @@ export function useChat() {
           );
           onSubmit();
           await client.submitPrompt({ profile: profileRef.current, session_id: id, text: body });
-          if (switchGen.current === generation) setActionError("");
+          if (isCurrent()) setActionError("");
           return true;
         } catch (error) {
-          if (switchGen.current !== generation) return false;
+          if (!isCurrent()) return false;
           const retry = lastPromptRef.current !== null;
           setStreaming(false);
           setWorking((current) => failSession(current, id, profileRef.current));
@@ -1631,6 +1630,7 @@ export function useChat() {
 
   /** What the chat holds of the gateway, dropped on sign-out. */
   const clearGatewayState = useCallback(() => {
+    setIdentityEpoch((epoch) => epoch + 1);
     clearSession();
     historyCache.current.clear();
     roomCache.current.clear();
@@ -1768,6 +1768,8 @@ export function useChat() {
 
   return {
     ...connection,
+    identityEpoch,
+    selectedRecordId: selectedRef.current?.id,
     locale,
     setLocale,
     actionError,

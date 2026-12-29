@@ -3,6 +3,7 @@
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { invoke as invokeCommand } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -247,6 +248,139 @@ describe("switching saved connections", () => {
       expect(chat().status).toBe("open");
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("does not auto-dial conflicting saved logins at boot", async () => {
+    const app = fakeApp(async (cmd) => {
+      if (cmd === "credentials_status") throw new Error("locked|Conflicting saved sign-ins");
+    });
+    app.book.connections[0]!.auth = "oauth";
+    app.book.connections[0]!.signed_out = false;
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().phase === "onboarding", "the sign-in form");
+    expect(chat().failure?.code).toBe("locked");
+    expect(app.gatewayCalls()).toEqual([]);
+  });
+
+  it("reports a refused sign-out on onboarding and lets the user retry before another login", async () => {
+    let refused = true;
+    let release!: () => void;
+    const app = await bootSaved(async (cmd) => {
+      if (cmd !== "credentials_clear") return;
+      if (refused) throw new Error("locked|clear refused");
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+    await act(async () => {
+      await Promise.allSettled([chat().logout()]);
+    });
+    expect(chat().phase).toBe("onboarding");
+    expect(chat().status).toBe("closed");
+    expect(app.book.connections[0]!.signed_out).toBe(false);
+    const failure = chat().failure;
+    await act(async () => {
+      expect(await app.signIn("b")).toEqual({ code: "logout", detail: "" });
+      expect(await chat().connectCloud(cloudUrl)).toEqual({ code: "logout", detail: "" });
+      await chat().switchConnection("b");
+    });
+    expect(app.book.active).toBe("a");
+    expect(
+      app.calls.some(({ cmd }) =>
+        ["credentials_save", "begin_cloud_login", "connections_activate"].includes(cmd),
+      ),
+    ).toBe(false);
+    refused = false;
+    const epoch = chat().identityEpoch;
+    let retry!: Promise<void>;
+    await act(async () => {
+      retry = chat().logout();
+    });
+    await waitFor(() => !!release, "the second clear");
+    const pending = chat().failure;
+    await act(async () => {
+      release();
+      await retry;
+    });
+    expect(pending).toEqual({ code: "logout", detail: "" });
+    expect(chat().identityEpoch).toBe(epoch);
+    expect(chat().failure).toBeNull();
+    expect(app.book.connections[0]!.signed_out).toBe(true);
+    await act(async () => {
+      await app.signIn("b");
+    });
+    expect(app.calls.filter(({ cmd }) => cmd === "credentials_clear")).toHaveLength(2);
+    expect(app.book.connections.map((item) => item.signed_out)).toEqual([true, false]);
+    expect(app.book.active).toBe("b");
+    expect(chat().status).toBe("open");
+    expect(chat().failure).toBeNull();
+    expect(failure).toEqual({ code: "logout", detail: "" });
+  });
+
+  it("keeps the next login when the previous disconnect fails late", async () => {
+    let reject!: () => void;
+    const app = await bootSaved(async (cmd) => {
+      if (cmd === "gateway_disconnect")
+        await new Promise<void>((_, fail) => {
+          reject = () => fail(new Error("network|refused"));
+        });
+    });
+    let logout!: Promise<void>;
+    let login!: Promise<unknown>;
+    await act(async () => {
+      logout = chat().logout();
+      login = app.signIn("b");
+    });
+    await waitFor(() => !!reject && app.book.active === "b", "the new saved login");
+    await act(async () => {
+      reject();
+      await Promise.all([logout, login]);
+    });
+    expect(chat().status).toBe("open");
+    expect(chat().failure).toBeNull();
+    expect(app.book.connections.map((item) => item.signed_out)).toEqual([true, false]);
+  });
+
+  it.each(["recover", "logout"])("handles a drop during cancel IPC (%s)", async (end) => {
+    const app = await bootSaved(async (cmd) => {
+      if (cmd === "cloud_sign_in") throw new Error("cancelled|cancelled by user");
+    });
+    let release!: () => void;
+    const bridge: { invoke: typeof invokeCommand } = Reflect.get(window, "__TAURI_INTERNALS__");
+    const { invoke } = bridge;
+    const ipc = vi.spyOn(bridge, "invoke").mockImplementation(async (cmd, args, options) => {
+      const result = await invoke(cmd, args, options);
+      if (cmd === "cancel_cloud_login") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return result;
+    });
+    const dials = () => app.gatewayCalls().filter((cmd) => cmd === "gateway_connect").length;
+    let login!: Promise<unknown>;
+    try {
+      act(() => {
+        login = chat().connectCloud(cloudUrl);
+      });
+      await waitFor(() => !!release, "cancel_cloud_login");
+      await act(async () => {
+        await app.drop();
+      });
+      expect(chat().status).toBe("reconnecting");
+      expect(dials()).toBe(1);
+      await act(async () => {
+        if (end === "logout") await chat().logout();
+        release();
+        await expect(login).resolves.toBe("cancelled");
+      });
+      expect(dials()).toBe(end === "logout" ? 1 : 2);
+      expect(chat().status).toBe(end === "logout" ? "closed" : "open");
+      if (end === "recover") expect(chat().sessionId).toBe("b-live");
+    } finally {
+      release?.();
+      ipc.mockRestore();
     }
   });
 
