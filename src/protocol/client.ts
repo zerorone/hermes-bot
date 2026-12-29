@@ -20,6 +20,11 @@ type EventHandler = (event: GatewayEvent) => void;
 type RequestHandler = (request: ServerRequest) => void;
 type CloseHandler = (info: { code: number }) => void;
 
+function subscribe<T>(handlers: Set<T>, handler: T): () => void {
+  handlers.add(handler);
+  return () => handlers.delete(handler);
+}
+
 interface Pending {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -55,19 +60,16 @@ export class HermesClient {
 
   constructor(private readonly requestTimeoutMs = 30000) {}
 
-  onEvent(handler: EventHandler): () => void {
-    this.eventHandlers.add(handler);
-    return () => this.eventHandlers.delete(handler);
+  onEvent(handler: EventHandler) {
+    return subscribe(this.eventHandlers, handler);
   }
 
-  onServerRequest(handler: RequestHandler): () => void {
-    this.requestHandlers.add(handler);
-    return () => this.requestHandlers.delete(handler);
+  onServerRequest(handler: RequestHandler) {
+    return subscribe(this.requestHandlers, handler);
   }
 
-  onClose(handler: CloseHandler): () => void {
-    this.closeHandlers.add(handler);
-    return () => this.closeHandlers.delete(handler);
+  onClose(handler: CloseHandler) {
+    return subscribe(this.closeHandlers, handler);
   }
 
   cursor(sessionId: string): Cursor | undefined {
@@ -110,7 +112,9 @@ export class HermesClient {
       },
       onClose: (info) => {
         if (generation !== this.generation) return;
-        this.handleClose(info);
+        // The Tauri adapter still owns native listeners after a remote close.
+        this.close();
+        for (const handler of this.closeHandlers) handler(info);
       },
     });
     previous?.close();
@@ -121,9 +125,13 @@ export class HermesClient {
       // A refused or timed-out capability probe can leave the socket usable.
     }
     if (replayIds.length > 0) await this.replayAll();
-    if (this.socket !== socket) throw new Error("socket closed");
+    this.assertAttached(socket);
     if (info.heartbeat) this.startHeartbeat(generation);
     return info;
+  }
+
+  assertAttached(socket: FrameSocket): void {
+    if (this.socket !== socket) throw new Error("socket closed");
   }
 
   close(): void {
@@ -131,7 +139,10 @@ export class HermesClient {
     this.clearHeartbeat();
     this.socket?.close();
     this.socket = null;
-    this.rejectPending(new Error("socket closed"));
+    const error = new Error("socket closed");
+    this.readyReject?.(error);
+    this.clearReady();
+    this.rejectPending(error);
   }
 
   request<T = unknown>(
@@ -275,17 +286,22 @@ export class HermesClient {
     }
   }
 
-  private waitForReady(generation: number): Promise<ReadyInfo> {
-    this.readyReject?.(new Error("socket replaced"));
+  private clearReady(): void {
+    this.readyWait = null;
     this.readyReject = null;
     if (this.readyTimer) clearTimeout(this.readyTimer);
+    this.readyTimer = null;
+  }
+
+  private waitForReady(generation: number): Promise<ReadyInfo> {
+    this.readyReject?.(new Error("socket replaced"));
+    this.clearReady();
     return new Promise((resolve, reject) => {
       this.readyWait = resolve;
       this.readyReject = reject;
       this.readyTimer = setTimeout(() => {
         if (generation !== this.generation) return;
-        this.readyWait = null;
-        this.readyReject = null;
+        this.clearReady();
         reject(new Error("timed out waiting for gateway.ready"));
       }, 10000);
     });
@@ -325,12 +341,8 @@ export class HermesClient {
         heartbeat: payload.heartbeat === true,
       };
       this.processEpoch = info.replayEpoch;
-      const wait = this.readyWait;
-      this.readyWait = null;
-      this.readyReject = null;
-      if (this.readyTimer) clearTimeout(this.readyTimer);
-      this.readyTimer = null;
-      wait?.(info);
+      this.readyWait?.(info);
+      this.clearReady();
     }
 
     if (sessionId && typeof event.seq === "number") {
@@ -399,21 +411,6 @@ export class HermesClient {
   private sendRaw(frame: string): void {
     if (!this.socket) throw new Error("gateway not connected");
     this.socket.send(frame);
-  }
-
-  private handleClose(info: { code: number }): void {
-    this.clearHeartbeat();
-    this.socket = null;
-    if (this.readyReject) {
-      const reject = this.readyReject;
-      this.readyWait = null;
-      this.readyReject = null;
-      if (this.readyTimer) clearTimeout(this.readyTimer);
-      this.readyTimer = null;
-      reject(new Error("socket closed"));
-    }
-    this.rejectPending(new Error("socket closed"));
-    for (const handler of this.closeHandlers) handler(info);
   }
 
   private rejectPending(error: Error): void {

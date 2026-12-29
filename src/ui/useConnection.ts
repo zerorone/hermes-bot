@@ -118,7 +118,6 @@ export function useConnection(deps: ConnectionDeps) {
   const depsRef = useRef(deps);
   depsRef.current = deps;
   const clientRef = useRef<HermesClient | null>(null);
-  const socketRef = useRef<FrameSocket | null>(null);
   const credentialsRef = useRef<Credentials | null>(null);
   const stoppedRef = useRef(false);
   const connectingRef = useRef(false);
@@ -167,8 +166,6 @@ export function useConnection(deps: ConnectionDeps) {
     depsRef.current.onLogout();
     clientRef.current?.close();
     clientRef.current = null;
-    socketRef.current?.close();
-    socketRef.current = null;
   }, []);
 
   const attachClient = useCallback(async (socket: FrameSocket) => {
@@ -189,14 +186,15 @@ export function useConnection(deps: ConnectionDeps) {
       });
       clientRef.current = client;
     }
-    socketRef.current?.close();
-    socketRef.current = socket;
+    const cancelled = () => stoppedRef.current || clientRef.current !== client;
     await client.attach(socket);
-    if (stoppedRef.current || clientRef.current !== client) return;
+    if (cancelled()) return;
+    await depsRef.current.afterAttach(client);
+    if (cancelled()) return;
+    client.assertAttached(socket);
     setStatus("open");
     setFailure(null);
     setPhase("chat");
-    await depsRef.current.afterAttach(client);
   }, []);
 
   const connectWith = useCallback(
@@ -232,6 +230,7 @@ export function useConnection(deps: ConnectionDeps) {
         await attachClient(socket);
         return null;
       } catch (error) {
+        if (stoppedRef.current) return null;
         logRequestFailure("connect", error);
         const outcome = classifyDialFailure(error, "connect");
         if (outcome.kind === "feature") {
@@ -419,7 +418,6 @@ export function useConnection(deps: ConnectionDeps) {
     saveLeftMarks(activeConnection(), liveMarks.current);
     if (!isTauri()) carryPreviewSignIn(credentialsRef.current);
     clientRef.current?.close();
-    socketRef.current?.close();
   }, []);
 
   const switchGateway = useCallback(

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import WS from "ws";
 import { startMock } from "../../mock/gateway.mjs";
 import { gatewayWebSocketUrl, mintGatewayTicket, passwordLogin, websocketProtocols } from "./auth";
@@ -116,7 +116,7 @@ describe("gateway client", () => {
     client.close();
   });
 
-  it("answers an approval request", async () => {
+  it("answers an approval request after other listeners unsubscribe", async () => {
     const client = await connect();
     await client.request("session.resume", { profile: "default", session_id: "s-welcome" });
     const requests: Array<{
@@ -127,6 +127,11 @@ describe("gateway client", () => {
     client.onServerRequest((request) => requests.push(request));
     const events: GatewayEvent[] = [];
     client.onEvent((event) => events.push(event));
+    const removed = vi.fn();
+    const offEvent = client.onEvent(removed);
+    const offRequest = client.onServerRequest(removed);
+    offEvent();
+    offRequest();
     const pending = client.submitPrompt({
       profile: "default",
       session_id: "s-welcome",
@@ -141,6 +146,7 @@ describe("gateway client", () => {
     await expect
       .poll(() => events.some((event) => event.type === "message.complete"), { timeout: 4000 })
       .toBe(true);
+    expect(removed).not.toHaveBeenCalled();
     client.close();
   });
 
@@ -326,6 +332,28 @@ describe("gateway client", () => {
     expect(gaps).toContain("s-welcome");
     expect(client.cursor("s-welcome")).toBeUndefined();
     client.close();
+  });
+
+  it.each(["remote", "local"])("releases the socket on %s close before ready", async (side) => {
+    const client = new HermesClient();
+    const close = vi.fn();
+    const lost = vi.fn();
+    client.onClose(lost);
+    const removed = vi.fn();
+    const off = client.onClose(removed);
+    off();
+    const attaching = client.attach({
+      send: vi.fn(),
+      close,
+      subscribe({ onClose }) {
+        if (side === "remote") onClose({ code: 1006 });
+      },
+    });
+    if (side === "local") client.close();
+    await expect(attaching).rejects.toThrow("socket closed");
+    expect(close).toHaveBeenCalledOnce();
+    expect(lost).toHaveBeenCalledTimes(side === "remote" ? 1 : 0);
+    expect(removed).not.toHaveBeenCalled();
   });
 
   it("rejects an attachment lost during replay", async () => {

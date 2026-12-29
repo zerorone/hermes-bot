@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import WS from "ws";
 import { startMock } from "../../mock/gateway.mjs";
 import * as staging from "../attach/stage";
 import { declinedValue, saveLoginAnswer } from "../chat/native";
@@ -112,10 +113,32 @@ describe("useChat against the mock gateway", () => {
     );
   }
 
+  async function holdResumeReply(id: string) {
+    await holdReplay();
+    // The gateway replies synchronously. Withhold just the selected record's snapshot.
+    const held: { socket?: WS } = {};
+    const original = WS.prototype.send;
+    const send = vi.spyOn(WS.prototype, "send").mockImplementation(function (this: WS, ...args) {
+      const call = mock.state.calls.at(-1);
+      if (!held.socket && call?.method === "session.resume" && call.params.session_id === id) {
+        held.socket = this;
+        return;
+      }
+      original.apply(this, args);
+    });
+    try {
+      await control("release");
+      await waitFor((chat) => !!held.socket && chat.historyPending, "the pending resume reply");
+      return held.socket!;
+    } finally {
+      send.mockRestore();
+    }
+  }
+
   async function dropAndReconnect() {
     const start = mock.state.calls.length;
     await control("drop");
-    // The socket opens before the transcript loads. Rooms are checked after it settles.
+    // The previous socket may still look open until the close event arrives.
     await waitFor(
       (chat) =>
         chat.status === "open" &&
@@ -418,6 +441,33 @@ describe("useChat against the mock gateway", () => {
     expect(await run((chat) => chat.send("continue"))).toBe(true);
   });
 
+  it("redials when the socket closes before the post-replay resume reply", async () => {
+    await expectQuoteRecovery(async (id) => {
+      const socket = await holdResumeReply(id);
+      const start = mock.state.calls.length;
+      socket.close(4000, "dropped");
+      await waitFor(() => socket.readyState === WS.CLOSED, "the socket close during resume");
+      await waitFor(
+        () => mock.state.calls.slice(start).some((call) => call.method === "client.capabilities"),
+        "a new dial after the lost resume reply",
+      );
+      await waitFor((chat) => chat.status === "open" && !chat.historyPending, "restored quote");
+    });
+  });
+
+  it("stays offline until resume finishes and lets logout cancel it", async () => {
+    await signIn();
+    await run((chat) => chat.startConversation("Travel"));
+    const socket = await holdResumeReply(chat().sessionId!);
+    expect(chat().status).toBe("reconnecting");
+    await run((chat) => chat.logout());
+    await waitFor(() => socket.readyState === WS.CLOSED, "logout during resume");
+    expect(chat().phase).toBe("onboarding");
+    expect(chat().status).toBe("closed");
+    expect(chat().sessionId).toBeNull();
+    expect(chat().failure).toBeNull();
+  });
+
   it("stays signed out when logout cancels a held replay", async () => {
     await signIn();
     await holdReplay();
@@ -544,14 +594,14 @@ describe("useChat against the mock gateway", () => {
     expect(chat().storedTitle).toBe(row.title);
   });
 
-  it("resumes the selected history and sends the next message there exactly once", async () => {
+  async function expectQuoteRecovery(reconnect: (id: string) => Promise<void>) {
     await signIn();
     const rows = await run((chat) => chat.loadHistory(""));
     const row = rows.find((row) => row.title === "Old quote")!;
     await run((chat) => chat.openStoredSession(row));
     expect(chat().sessionId).toBe(row.id);
     const start = mock.state.calls.length;
-    await dropAndReconnect();
+    await reconnect(row.id);
 
     expect(chat().sessionId).toBe(row.id);
     expect(chat().viewingStored).toBe(true);
@@ -565,6 +615,10 @@ describe("useChat against the mock gateway", () => {
     expect(calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
       { params: { profile: "default", session_id: row.id, text: "revise it" } },
     ]);
+  }
+
+  it("resumes the selected history and sends the next message there exactly once", async () => {
+    await expectQuoteRecovery(dropAndReconnect);
   });
 
   it("uses the live resume handle but reopens the stored id on the next socket", async () => {
