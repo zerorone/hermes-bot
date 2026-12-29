@@ -137,6 +137,7 @@ describe("App against the mock gateway", () => {
     const hint = get("xmuse-gateway-hint");
     const local = get("xmuse-local-gateway") as HTMLButtonElement;
     expect(server.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(server.getAttribute("spellcheck")).toBe("false");
     expect(hint.textContent).toContain("XMuse");
     expect(hint.textContent).toContain("http://127.0.0.1:9120");
     expect(hint.textContent).toContain("HTTPS");
