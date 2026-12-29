@@ -80,7 +80,10 @@ export async function renameProfileOnServer(
  * Rust owns the cookie jar and the socket. This adapter only carries JSON-RPC
  * text. `close` drops the listeners; it does not tear down a newer Rust socket.
  */
-export async function openTauriGateway(): Promise<FrameSocket> {
+export async function openTauriGateway(
+  socketId: string,
+  current: () => boolean,
+): Promise<FrameSocket> {
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
   const buffer: string[] = [];
@@ -88,37 +91,40 @@ export async function openTauriGateway(): Promise<FrameSocket> {
   let closed: { code: number } | null = null;
   let disposed = false;
 
-  const unframe = await listen<string>("gateway://frame", (event) => {
+  const unframe = await listen<string>(`gateway://frame/${socketId}`, (event) => {
     if (disposed) return;
     if (handlers) handlers.onFrame(event.payload);
     else buffer.push(event.payload);
   });
-  const unstate = await listen<string>("gateway://state", (event) => {
+  let unstate: (() => void) | undefined;
+  const close = () => {
     if (disposed) return;
-    if (event.payload === "closed" || event.payload.startsWith("error")) {
-      closed = { code: 1006 };
-      handlers?.onClose(closed);
-    }
-  });
-
-  try {
-    await invoke("gateway_connect");
-  } catch (error) {
+    disposed = true;
     unframe();
-    unstate();
+    unstate?.();
+  };
+  try {
+    unstate = await listen<string>(`gateway://state/${socketId}`, (event) => {
+      if (disposed) return;
+      if (event.payload === "closed" || event.payload.startsWith("error")) {
+        closed = { code: 1006 };
+        handlers?.onClose(closed);
+      }
+    });
+    if (!current()) throw new ProtocolError("cancelled", "Gateway connection cancelled");
+    await invoke("gateway_connect", { socketId });
+  } catch (error) {
+    close();
     throw error;
   }
 
   return {
     send(frame: string) {
-      void invoke("gateway_send", { frame });
+      void invoke("gateway_send", { socketId, frame }).catch(() => {
+        if (!disposed) handlers?.onClose({ code: 1006 });
+      });
     },
-    close() {
-      if (disposed) return;
-      disposed = true;
-      unframe();
-      unstate();
-    },
+    close,
     subscribe(next) {
       handlers = next;
       if (disposed) return;
@@ -128,10 +134,10 @@ export async function openTauriGateway(): Promise<FrameSocket> {
   };
 }
 
-export async function disconnectTauri(): Promise<void> {
+export async function disconnectTauri(socketId?: string): Promise<void> {
   if (!isTauri()) return;
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("gateway_disconnect");
+  await invoke("gateway_disconnect", { socketId });
 }
 
 /**

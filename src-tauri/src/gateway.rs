@@ -1,12 +1,12 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
 use crate::debug_log::DebugLog;
 use crate::headers::{
@@ -26,99 +26,222 @@ const HOST_GATEWAYS_PATH: &str = "/api/gateway-connections";
 const SIDE_METHODS: [&str; 3] = ["profiles.list", "groups.capabilities", "groups.peer.invite"];
 const SIDE_CALL_ID: &str = "side-1";
 
+const CANCELLED: &str = "cancelled|Gateway connection cancelled";
+const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub enum Event<'a> {
+    State(&'a str),
+    Frame(&'a str),
+    KeepAlive(bool),
+}
+
+#[derive(Clone)]
+struct Session {
+    generation: u64,
+    connection: String,
+    login: Login,
+    client: reqwest::Client,
+    reauth: Arc<Mutex<()>>,
+}
+
+impl Session {
+    fn new(generation: u64, connection: String, login: Login) -> Result<Self, String> {
+        // 每次登录独占 cookie jar，旧请求的 Set-Cookie 不能覆盖新身份。
+        let client = reqwest::Client::builder()
+            .cookie_store(!login.is_oauth())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("network|{error}"))?;
+        Ok(Self {
+            generation,
+            connection,
+            login,
+            client,
+            reauth: Arc::default(),
+        })
+    }
+}
+
+struct Link {
+    socket_id: Option<String>,
+    emit: Box<dyn Fn(Event<'_>) + Send + Sync>,
+    worker: JoinHandle<()>,
+    outbound: Option<mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    link: Option<Link>,
+    session: Option<Session>,
+}
+
+impl State {
+    fn current(&self, generation: u64) -> Option<&Link> {
+        self.link.as_ref().filter(|_| self.generation == generation)
+    }
+
+    fn open(&mut self, session: Session, tx: mpsc::UnboundedSender<String>) -> bool {
+        let Some(link) = self
+            .link
+            .as_mut()
+            .filter(|_| self.generation == session.generation)
+        else {
+            return false;
+        };
+        self.session = Some(session);
+        link.outbound = Some(tx);
+        (link.emit)(Event::KeepAlive(true));
+        (link.emit)(Event::State("open"));
+        true
+    }
+
+    fn frame(&self, generation: u64, text: &str) -> bool {
+        let Some(link) = self.current(generation) else {
+            return false;
+        };
+        (link.emit)(Event::Frame(text));
+        true
+    }
+
+    fn finish(&mut self, generation: u64, status: &str) {
+        if self.generation == generation {
+            self.release(Some(status));
+        }
+    }
+
+    fn release(&mut self, status: Option<&str>) -> Option<JoinHandle<()>> {
+        let link = self.link.take()?;
+        if status.is_none() {
+            // 中止整个任务，连同尚未完成的升级、阻塞写和队列一并丢弃。
+            link.worker.abort();
+        }
+        // 中继不可用时，登录页仍需用宿主的 HTTP 会话列出可返回的网关。
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.login.relay.is_empty())
+        {
+            self.session = None;
+        }
+        if link.outbound.is_some() {
+            (link.emit)(Event::KeepAlive(false));
+        }
+        if let Some(status) = status {
+            (link.emit)(Event::State(status));
+        }
+        Some(link.worker)
+    }
+}
+
+#[derive(Clone)]
 pub struct Gateway {
-    /// `(oauth, client)`. OAuth uses a jar with no cookies so a leftover
-    /// password session is not sent beside the bearer token.
-    http: Mutex<Option<(bool, reqwest::Client)>>,
-    login: Mutex<Option<Login>>,
-    /// Saved connection the login belongs to. A token refresh is written back
-    /// to this slot, even when it finishes after the user switched away.
-    /// Lock order: `connection` before `login`.
-    connection: Mutex<Option<String>>,
-    /// One refresh at a time. A second 401 that already sees a new access token skips it.
-    reauth: Mutex<()>,
+    state: Arc<Mutex<State>>,
     secrets_dir: PathBuf,
-    generation: Arc<AtomicU64>,
-    outbound: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     debug: Arc<DebugLog>,
 }
+
+type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl Gateway {
     pub fn new(debug: Arc<DebugLog>, secrets_dir: PathBuf) -> Self {
         Self {
-            http: Mutex::new(None),
-            login: Mutex::new(None),
-            connection: Mutex::new(None),
-            reauth: Mutex::new(()),
+            state: Arc::default(),
             secrets_dir,
-            generation: Arc::new(AtomicU64::new(0)),
-            outbound: Arc::new(Mutex::new(None)),
             debug,
         }
     }
 
     pub async fn connect(
         &self,
-        app: AppHandle,
-        connection: String,
-        mut login: Login,
-        relay: String,
+        socket_id: Option<String>,
+        emit: impl Fn(Event<'_>) + Send + Sync + 'static,
     ) -> Result<(), String> {
-        login.relay = relay;
-        install_crypto();
-        self.disconnect().await;
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = app.emit("gateway://state", "connecting");
-
-        let oauth = login.is_oauth();
-        let client = self.http_client(oauth).await?;
-        self.set_signed_in(Some(connection), login.clone()).await;
-        let login = if oauth {
-            self.ensure_fresh(login).await.map_err(|error| {
-                let _ = app.emit("gateway://state", format!("error:{error}"));
-                error
-            })?
-        } else {
-            login_password(&client, &login).await.map_err(|error| {
-                let _ = app.emit("gateway://state", format!("error:{error}"));
-                error
-            })?;
-            login
-        };
-        *self.login.lock().await = Some(login.clone());
-        let ticket = match mint_ticket(&client, &login).await {
-            Ok(ticket) => ticket,
-            Err(error) if error.starts_with("unauthorized|") => {
-                let rejected = login.access_token.clone();
-                self.reauthenticate(
-                    &client,
-                    if login.is_oauth() {
-                        Some(rejected.as_str())
-                    } else {
-                        None
-                    },
-                )
-                .await
-                .map_err(|retry| {
-                    let _ = app.emit("gateway://state", format!("error:{retry}"));
-                    retry
-                })?;
-                let fresh = self.signed_in().await.map_err(|retry| {
-                    let _ = app.emit("gateway://state", format!("error:{retry}"));
-                    retry
-                })?;
-                mint_ticket(&client, &fresh).await.map_err(|retry| {
-                    let _ = app.emit("gateway://state", format!("error:{retry}"));
-                    retry
-                })?
+        let (ready, result) = oneshot::channel();
+        let mut state = self.state.lock().await;
+        let old = state.release(None);
+        state.session = None;
+        state.generation += 1;
+        let generation = state.generation;
+        emit(Event::State("connecting"));
+        let gateway = self.clone();
+        let worker = tokio::spawn(async move {
+            if let Some(old) = old {
+                let _ = old.await;
             }
+            gateway.run(generation, ready).await;
+        });
+        state.link = Some(Link {
+            socket_id,
+            emit: Box::new(emit),
+            worker,
+            outbound: None,
+        });
+        drop(state);
+        result.await.unwrap_or_else(|_| Err(CANCELLED.into()))
+    }
+
+    async fn run(&self, generation: u64, ready: oneshot::Sender<Result<(), String>>) {
+        let dial = tokio::time::timeout(DIAL_TIMEOUT, self.dial(generation))
+            .await
+            .unwrap_or_else(|_| Err("timeout|Gateway handshake timed out".into()));
+        let (session, stream, hidden) = match dial {
+            Ok(opened) => opened,
             Err(error) => {
-                let _ = app.emit("gateway://state", format!("error:{error}"));
-                return Err(error);
+                let mut state = self.state.lock().await;
+                if state.current(generation).is_some() {
+                    state.finish(generation, &format!("error:{error}"));
+                    let _ = ready.send(Err(error));
+                }
+                return;
             }
         };
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut state = self.state.lock().await;
+            if !state.open(session, tx) {
+                return;
+            }
+            if ready.send(Ok(())).is_err() {
+                state.finish(generation, "closed");
+                return;
+            }
+        }
+        self.pump(generation, stream, rx, hidden).await;
+        self.state.lock().await.finish(generation, "closed");
+    }
 
-        let login = self.signed_in().await.unwrap_or(login);
+    async fn dial(&self, generation: u64) -> Result<(Session, Socket, Vec<String>), String> {
+        install_crypto();
+        let dir = self.secrets_dir.clone();
+        let (connection, mut login) =
+            tokio::task::spawn_blocking(move || crate::connections::active_login(&dir))
+                .await
+                .map_err(|_| "locked|Could not read saved sign-in".to_string())??
+                .and_then(|(connection, login)| login.map(|login| (connection, login)))
+                .ok_or_else(|| "invalid_credentials|Sign in first".to_string())?;
+        login.relay = connection.route;
+        let mut session = Session::new(generation, connection.id, login)?;
+        if !session.login.is_oauth()
+            || native_oauth::needs_refresh(session.login.expires_at, native_oauth::unix_now())
+        {
+            session.login = self.authenticate(&session).await?;
+        }
+        if !session.login.relay.is_empty() {
+            let mut state = self.state.lock().await;
+            if state.current(generation).is_none() {
+                return Err(CANCELLED.into());
+            }
+            state.session = Some(session.clone());
+        }
+        let ticket = match mint_ticket(&session.client, &session.login).await {
+            Err(error) if error.starts_with("unauthorized|") => {
+                session.login = self.authenticate(&session).await?;
+                mint_ticket(&session.client, &session.login).await?
+            }
+            other => other?,
+        };
+        let login = &session.login;
         let url = websocket_url(&login.api_base())?;
         let request = if login.relay.is_empty() {
             websocket_request(&url, &ticket)?
@@ -144,11 +267,9 @@ impl Gateway {
                         }
                         _ => None,
                     };
-                    let message = relayed.map(str::to_string).unwrap_or_else(|| {
-                        format!("network|{}", redact(&error.to_string(), &refs))
-                    });
-                    let _ = app.emit("gateway://state", format!("error:{message}"));
-                    message
+                    relayed
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("network|{}", redact(&error.to_string(), &refs)))
                 })?;
         let selected = response
             .headers()
@@ -160,84 +281,96 @@ impl Gateway {
         let relayed_plain = !login.relay.is_empty() && selected.is_empty();
         if selected != GATEWAY_PROTOCOL && !relayed_plain {
             let message = "protocol|server did not select hermes-gateway-v1";
-            let _ = app.emit("gateway://state", format!("error:{message}"));
             return Err(message.into());
         }
 
-        let (mut write, mut read) = stream.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        *self.outbound.lock().await = Some(tx);
-
-        let app_task = app.clone();
-        let generation_slot = Arc::clone(&self.generation);
-        let outbound_slot = Arc::clone(&self.outbound);
-        let debug = Arc::clone(&self.debug);
-        let hidden_task = hidden.clone();
-        debug.record("ws open");
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    outgoing = rx.recv() => {
-                        let Some(frame) = outgoing else {
-                            debug.record("ws outbound_dropped");
-                            let _ = write.send(Message::Close(None)).await;
-                            break;
-                        };
-                        debug.record_out(&frame);
-                        if write.send(Message::Text(frame.into())).await.is_err() {
-                            debug.record("ws write_error");
-                            break;
-                        }
-                    }
-                    incoming = read.next() => {
-                        match incoming {
-                            Some(Ok(Message::Text(text))) => {
-                                debug.record_in(&text);
-                                let _ = app_task.emit("gateway://frame", text.to_string());
-                            }
-                            Some(Ok(Message::Binary(bytes))) => {
-                                if let Ok(text) = String::from_utf8(bytes.to_vec()) {
-                                    debug.record_in(&text);
-                                    let _ = app_task.emit("gateway://frame", text);
-                                }
-                            }
-                            Some(Ok(Message::Ping(payload))) => {
-                                if write.send(Message::Pong(payload)).await.is_err() {
-                                    debug.record("ws pong_error");
-                                    break;
-                                }
-                            }
-                            Some(Ok(Message::Close(frame))) => {
-                                debug.record(&format!("ws close_frame code={:?}", frame.as_ref().map(|item| item.code)));
-                                break;
-                            }
-                            Some(Err(error)) => {
-                                let refs = secret_refs(&hidden_task);
-                                debug.record(&format!("ws read_error={}", redact(&error.to_string(), &refs)));
-                                break;
-                            }
-                            None => {
-                                debug.record("ws read_end");
-                                break;
-                            }
-                            Some(Ok(_)) => {}
-                        }
-                    }
-                }
-            }
-            if generation_slot.load(Ordering::SeqCst) == generation {
-                *outbound_slot.lock().await = None;
-                let _ = app_task.emit("gateway://state", "closed");
-            }
-        });
-
-        let _ = app.emit("gateway://state", "open");
-        Ok(())
+        Ok((session, stream, hidden))
     }
 
-    pub async fn disconnect(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.outbound.lock().await = None;
+    async fn pump(
+        &self,
+        generation: u64,
+        stream: Socket,
+        mut rx: mpsc::UnboundedReceiver<String>,
+        hidden: Vec<String>,
+    ) {
+        let (mut write, mut read) = stream.split();
+        let debug = &self.debug;
+        debug.record("ws open");
+        loop {
+            let text = tokio::select! {
+                outgoing = rx.recv() => {
+                    let Some(frame) = outgoing else { break };
+                    if self.state.lock().await.current(generation).is_none() {
+                        break;
+                    }
+                    debug.record_out(&frame);
+                    if write.send(Message::Text(frame.into())).await.is_err() {
+                        debug.record("ws write_error");
+                        break;
+                    }
+                    continue;
+                }
+                incoming = read.next() => match incoming {
+                    Some(Ok(Message::Text(text))) => text.to_string(),
+                    Some(Ok(Message::Binary(bytes))) => {
+                        let Ok(text) = String::from_utf8(bytes.to_vec()) else { continue };
+                        text
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if write.send(Message::Pong(payload)).await.is_err() {
+                            debug.record("ws pong_error");
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        debug.record(&format!("ws close_frame code={:?}", frame.as_ref().map(|item| item.code)));
+                        break;
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => {
+                        debug.record(&format!("ws read_error={}", redact(&error.to_string(), &secret_refs(&hidden))));
+                        break;
+                    }
+                    None => {
+                        debug.record("ws read_end");
+                        break;
+                    }
+                }
+            };
+            if !self.state.lock().await.frame(generation, &text) {
+                break;
+            }
+            debug.record_in(&text);
+        }
+    }
+
+    pub async fn disconnect(&self, socket_id: Option<&str>) {
+        let mut state = self.state.lock().await;
+        let Some(link) = state.link.as_ref() else {
+            return;
+        };
+        if link.socket_id.as_deref() != socket_id {
+            return;
+        }
+        let old = state.release(None);
+        drop(state);
+        if let Some(old) = old {
+            let _ = old.await;
+        }
+    }
+
+    pub async fn logout(&self) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let old = state.release(None);
+        state.session = None;
+        let result = crate::connections::forget_active(&self.secrets_dir);
+        drop(state);
+        if let Some(old) = old {
+            let _ = old.await;
+        }
+        result
     }
 
     /// `PATCH /api/profiles/{name}` with the cookie jar from login. Retries once after 401.
@@ -246,11 +379,11 @@ impl Gateway {
         name: &str,
         new_name: &str,
     ) -> Result<serde_json::Value, String> {
-        let login = self.signed_in().await?;
-        let client = self.http_client(login.is_oauth()).await?;
-        let response = patch_profile(&client, &login, name, new_name).await?;
+        let session = self.signed_in().await?;
+        let Session { client, login, .. } = &session;
+        let response = patch_profile(client, login, name, new_name).await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |fresh| {
+            .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
                 async move { patch_profile(&client, &fresh, name, new_name).await }
             })
@@ -274,11 +407,11 @@ impl Gateway {
         {
             return Err("invalid_path|Refused path".into());
         }
-        let login = self.signed_in().await?;
-        let client = self.http_client(login.is_oauth()).await?;
-        let response = download_file(&client, &login, path, profile).await?;
+        let session = self.signed_in().await?;
+        let Session { client, login, .. } = &session;
+        let response = download_file(client, login, path, profile).await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |fresh| {
+            .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
                 let path = path.to_string();
                 let profile = profile.to_string();
@@ -327,11 +460,11 @@ impl Gateway {
     /// `GET /api/cron/jobs?profile=` through the cookie jar. Raw jobs include `live_execution`.
     pub async fn list_cron(&self, profile: &str) -> Result<serde_json::Value, String> {
         refuse_profile(profile)?;
-        let login = self.signed_in().await?;
-        let client = self.http_client(login.is_oauth()).await?;
-        let response = get_cron(&client, &login, profile).await?;
+        let session = self.signed_in().await?;
+        let Session { client, login, .. } = &session;
+        let response = get_cron(client, login, profile).await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |fresh| {
+            .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
                 async move { get_cron(&client, &fresh, profile).await }
             })
@@ -347,11 +480,11 @@ impl Gateway {
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
         let (verb, path) = allowed_api_path(method, path)?;
-        let login = self.signed_in().await?;
-        let client = self.http_client(login.is_oauth()).await?;
-        let response = send_api(&client, &login, verb.clone(), &path, body.clone()).await?;
+        let session = self.signed_in().await?;
+        let Session { client, login, .. } = &session;
+        let response = send_api(client, login, verb.clone(), &path, body.clone()).await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |fresh| {
+            .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
                 let verb = verb.clone();
                 let path = path.clone();
@@ -376,25 +509,16 @@ impl Gateway {
             return Err("invalid_method|This call is not allowed on another gateway".into());
         }
         install_crypto();
-        let mut login = self.signed_in().await?;
+        let session = self.signed_in().await?;
+        let client = &session.client;
+        let mut login = session.login.clone();
         login.relay = route.to_string();
-        let client = self.http_client(login.is_oauth()).await?;
-        let ticket = match mint_ticket(&client, &login).await {
+        let ticket = match mint_ticket(client, &login).await {
             Ok(ticket) => ticket,
             Err(error) if error.starts_with("unauthorized|") => {
-                let rejected = login.access_token.clone();
-                self.reauthenticate(
-                    &client,
-                    if login.is_oauth() {
-                        Some(rejected.as_str())
-                    } else {
-                        None
-                    },
-                )
-                .await?;
-                login = self.signed_in().await?;
+                login = self.reauthenticate(&session).await?;
                 login.relay = route.to_string();
-                mint_ticket(&client, &login).await?
+                mint_ticket(client, &login).await?
             }
             Err(error) => return Err(error),
         };
@@ -475,11 +599,12 @@ impl Gateway {
     /// The gateways saved on the signed-in Hermes host (`GET /api/gateway-connections`),
     /// always asked of the host itself, whichever gateway the socket is on.
     pub async fn host_gateways(&self) -> Result<serde_json::Value, String> {
-        let mut login = self.signed_in().await?;
+        let session = self.signed_in().await?;
+        let client = &session.client;
+        let mut login = session.login.clone();
         login.relay.clear();
-        let client = self.http_client(login.is_oauth()).await?;
         let response = send_api(
-            &client,
+            client,
             &login,
             reqwest::Method::GET,
             HOST_GATEWAYS_PATH,
@@ -487,7 +612,7 @@ impl Gateway {
         )
         .await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |mut fresh| {
+            .retry_unauthorized(&session, response, |mut fresh| {
                 let client = client.clone();
                 fresh.relay.clear();
                 async move {
@@ -520,11 +645,11 @@ impl Gateway {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err("too_large|File is too large; cap is 16 MiB".into());
         }
-        let login = self.signed_in().await?;
-        let client = self.http_client(login.is_oauth()).await?;
-        let response = post_file(&client, &login, profile, name, bytes).await?;
+        let session = self.signed_in().await?;
+        let Session { client, login, .. } = &session;
+        let response = post_file(client, login, profile, name, bytes).await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |fresh| {
+            .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
                 async move { post_file(&client, &fresh, profile, name, bytes).await }
             })
@@ -543,11 +668,11 @@ impl Gateway {
         if data_url.len() > 25 * 1024 * 1024 * 4 / 3 + 64 {
             return Err("too_large|Image is too large; cap is 25 MB".into());
         }
-        let login = self.signed_in().await?;
-        let client = self.http_client(login.is_oauth()).await?;
-        let response = post_image(&client, &login, profile, filename, data_url).await?;
+        let session = self.signed_in().await?;
+        let Session { client, login, .. } = &session;
+        let response = post_image(client, login, profile, filename, data_url).await?;
         let response = self
-            .retry_unauthorized(&client, &login, response, |fresh| {
+            .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
                 async move { post_image(&client, &fresh, profile, filename, data_url).await }
             })
@@ -555,109 +680,82 @@ impl Gateway {
         json_body(response).await
     }
 
-    async fn signed_in(&self) -> Result<Login, String> {
-        self.login
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| "unauthorized|Sign in first".to_string())
-    }
-
-    async fn http_client(&self, oauth: bool) -> Result<reqwest::Client, String> {
-        let mut slot = self.http.lock().await;
-        if slot.as_ref().map(|(mode, _)| *mode) != Some(oauth) {
-            let client = reqwest::Client::builder()
-                .cookie_store(!oauth)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|error| format!("network|{error}"))?;
-            *slot = Some((oauth, client));
-        }
-        Ok(slot
+    async fn signed_in(&self) -> Result<Session, String> {
+        let state = self.state.lock().await;
+        let session = state
+            .session
             .as_ref()
-            .expect("http client was just inserted")
-            .1
-            .clone())
-    }
-
-    /// Refresh a native token that is inside the skew window, before the ticket call.
-    async fn ensure_fresh(&self, login: Login) -> Result<Login, String> {
-        if !login.is_oauth()
-            || !native_oauth::needs_refresh(login.expires_at, native_oauth::unix_now())
-        {
-            return Ok(login);
-        }
-        let _guard = self.reauth.lock().await;
-        let (connection, current) = self.session().await;
-        let current = current.unwrap_or(login);
-        if !native_oauth::needs_refresh(current.expires_at, native_oauth::unix_now()) {
-            return Ok(current);
-        }
-        self.refresh_stored(connection, &current).await
-    }
-
-    /// One re-login after HTTP 401. Password repeats the form. OAuth rotates the refresh token once.
-    async fn reauthenticate(
-        &self,
-        client: &reqwest::Client,
-        rejected_access: Option<&str>,
-    ) -> Result<(), String> {
-        let _guard = self.reauth.lock().await;
-        let (connection, current) = self.session().await;
-        let current = current.ok_or_else(|| "unauthorized|Sign in first".to_string())?;
-        if !current.is_oauth() {
-            return login_password(client, &current).await;
-        }
-        if let (Some(rejected), Some(current_token)) = (rejected_access, current.access_bearer()) {
-            if rejected != current_token {
-                return Ok(());
+            .ok_or_else(|| "unauthorized|Sign in first".to_string())?;
+        if state.link.is_none() && !session.login.relay.is_empty() {
+            // 同一宿主改用另一个 OAuth 账号时，保存的连接 id 可能不变。
+            let same_host = crate::connections::active_login(&self.secrets_dir)?.is_some_and(
+                |(host, login)| {
+                    host.id == session.connection
+                        && login
+                            .is_some_and(|saved| saved.access_token == session.login.access_token)
+                },
+            );
+            if !same_host {
+                return Err(CANCELLED.into());
             }
         }
-        self.refresh_stored(connection, &current).await.map(|_| ())
+        Ok(session.clone())
     }
 
-    /// The connection id and login, read together so they always match.
-    async fn session(&self) -> (Option<String>, Option<Login>) {
-        let connection = self.connection.lock().await;
-        let login = self.login.lock().await;
-        (connection.clone(), login.clone())
-    }
-
-    async fn set_signed_in(&self, connection: Option<String>, login: Login) {
-        let mut slot = self.connection.lock().await;
-        let mut current = self.login.lock().await;
-        *slot = connection;
-        *current = Some(login);
-    }
-
-    /// Persist a rotated (or revoked) token to the connection it came from.
-    /// The in-memory login is replaced only while that connection is still
-    /// the one in use, so a refresh that ends after a switch never leaks the
-    /// old gateway's token into the new session.
-    async fn store_refreshed(
-        &self,
-        connection: &Option<String>,
-        next: &Login,
-    ) -> Result<(), String> {
-        if let Some(id) = connection {
-            secrets::save(&self.secrets_dir, Slot::Connection(id), next)?;
+    async fn authenticate(&self, session: &Session) -> Result<Login, String> {
+        if session.login.is_oauth() {
+            self.refresh_stored(session).await
+        } else {
+            login_password(&session.client, &session.login).await?;
+            Ok(session.login.clone())
         }
-        let slot = self.connection.lock().await;
-        if *slot == *connection {
-            *self.login.lock().await = Some(next.clone());
+    }
+
+    async fn reauthenticate(&self, rejected: &Session) -> Result<Login, String> {
+        // 同一代的并发 401 共享一次刷新，不占用连接状态锁。
+        let _guard = rejected.reauth.lock().await;
+        let current = self.signed_in().await?;
+        if current.generation != rejected.generation {
+            return Err(CANCELLED.into());
+        }
+        if current.login.is_oauth() && current.login.access_token != rejected.login.access_token {
+            return Ok(current.login);
+        }
+        let fresh = self.authenticate(&current).await?;
+        if self.signed_in().await?.generation != current.generation {
+            return Err(CANCELLED.into());
+        }
+        Ok(fresh)
+    }
+
+    async fn store_refreshed(&self, session: &Session, next: &Login) -> Result<(), String> {
+        // 切换后仍归原槽位。注销或重新登录已经改变该槽位时，不能复活旧凭据。
+        let mut state = self.state.lock().await;
+        let slot = Slot::Connection(&session.connection);
+        let stored =
+            secrets::load(&self.secrets_dir, slot)?.ok_or_else(|| CANCELLED.to_string())?;
+        if stored.refresh_token != session.login.refresh_token
+            || stored.access_token != session.login.access_token
+        {
+            return Err(CANCELLED.into());
+        }
+        secrets::save(&self.secrets_dir, slot, next)?;
+        if let Some(current) = state
+            .session
+            .as_mut()
+            .filter(|s| s.generation == session.generation)
+        {
+            current.login = next.clone();
         }
         Ok(())
     }
 
-    async fn refresh_stored(
-        &self,
-        connection: Option<String>,
-        current: &Login,
-    ) -> Result<Login, String> {
+    async fn refresh_stored(&self, session: &Session) -> Result<Login, String> {
+        let current = &session.login;
         match native_oauth::refresh(current).await {
             Ok(mut next) => {
                 next.relay = current.relay.clone();
-                self.store_refreshed(&connection, &next).await?;
+                self.store_refreshed(session, &next).await?;
                 Ok(next)
             }
             Err(error) if error.starts_with("unauthorized|") => {
@@ -665,7 +763,7 @@ impl Gateway {
                 cleared.access_token.clear();
                 cleared.refresh_token.clear();
                 cleared.expires_at = 0;
-                let _ = self.store_refreshed(&connection, &cleared).await;
+                let _ = self.store_refreshed(session, &cleared).await;
                 Err(error)
             }
             Err(error) => Err(error),
@@ -674,8 +772,7 @@ impl Gateway {
 
     async fn retry_unauthorized<F, Fut>(
         &self,
-        client: &reqwest::Client,
-        login: &Login,
+        session: &Session,
         response: reqwest::Response,
         again: F,
     ) -> Result<reqwest::Response, String>
@@ -686,24 +783,16 @@ impl Gateway {
         if response.status().as_u16() != 401 {
             return Ok(response);
         }
-        let rejected = login.access_token.clone();
-        self.reauthenticate(
-            client,
-            if login.is_oauth() {
-                Some(rejected.as_str())
-            } else {
-                None
-            },
-        )
-        .await?;
-        let fresh = self.signed_in().await?;
-        again(fresh).await
+        again(self.reauthenticate(session).await?).await
     }
 
-    pub async fn send(&self, frame: String) -> Result<(), String> {
-        let outbound = self.outbound.lock().await;
-        let sender = outbound
+    pub async fn send(&self, socket_id: Option<&str>, frame: String) -> Result<(), String> {
+        let state = self.state.lock().await;
+        let sender = state
+            .link
             .as_ref()
+            .filter(|link| link.socket_id.as_deref() == socket_id)
+            .and_then(|link| link.outbound.as_ref())
             .ok_or_else(|| "network|not connected".to_string())?;
         sender
             .send(frame)
@@ -1292,6 +1381,229 @@ fn map_status(status: u16, stage: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{timeout, Duration};
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    struct Attempt {
+        dial: JoinHandle<Result<(), String>>,
+        peer: TcpStream,
+        events: mpsc::UnboundedReceiver<String>,
+    }
+
+    async fn read_headers(peer: &mut TcpStream) -> String {
+        let mut reader = BufReader::new(peer);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(
+                reader.read_line(&mut headers).await.unwrap(),
+                0,
+                "partial HTTP"
+            );
+        }
+        headers
+    }
+
+    async fn attempt(gateway: &Gateway, id: Option<&str>) -> Attempt {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let login = Login {
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            auth: "oauth".into(),
+            access_token: "fixture".into(),
+            expires_at: native_oauth::unix_now() + 3600,
+            ..Login::default()
+        };
+        crate::connections::remember(&gateway.secrets_dir, &login).unwrap();
+        let gateway = gateway.clone();
+        let id = id.map(str::to_owned);
+        let (tx, events) = mpsc::unbounded_channel();
+        let dial = tokio::spawn(async move {
+            gateway
+                .connect(id, move |event| {
+                    let line = match event {
+                        Event::State(state) => state.to_owned(),
+                        Event::Frame(text) => format!("frame:{text}"),
+                        Event::KeepAlive(on) => format!("keep:{on}"),
+                    };
+                    let _ = tx.send(line);
+                })
+                .await
+        });
+        let (mut ticket, _) = listener.accept().await.unwrap();
+        let headers = read_headers(&mut ticket).await;
+        assert!(headers.starts_with("POST /api/auth/ws-ticket "));
+        let body = r#"{"ticket":"fixture"}"#;
+        ticket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        Attempt { dial, peer, events }
+    }
+
+    async fn upgrade(
+        attempt: Attempt,
+    ) -> (WebSocketStream<TcpStream>, mpsc::UnboundedReceiver<String>) {
+        let peer = tokio_tungstenite::accept_hdr_async(
+            attempt.peer,
+            |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", GATEWAY_PROTOCOL.parse().unwrap());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        attempt.dial.await.unwrap().unwrap();
+        let mut events = attempt.events;
+        for expected in ["connecting", "keep:true", "open"] {
+            assert_eq!(events.recv().await.as_deref(), Some(expected));
+        }
+        (peer, events)
+    }
+
+    #[tokio::test]
+    async fn unanswered_upgrade_should_end_before_the_watchdog() {
+        let sandbox = crate::connections::tests::sandbox("gateway-stall");
+        let gateway = Gateway::new(Arc::new(DebugLog::open(&sandbox.dir)), sandbox.dir.clone());
+        for action in ["timeout", "logout", "disconnect"] {
+            let started = std::time::Instant::now();
+            let Attempt {
+                dial,
+                mut peer,
+                mut events,
+            } = timeout(Duration::from_secs(2), attempt(&gateway, Some("a")))
+                .await
+                .unwrap();
+            let headers = timeout(Duration::from_secs(2), read_headers(&mut peer))
+                .await
+                .expect("no upgrade request");
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("Upgrade: websocket")),
+                "missing WebSocket upgrade"
+            );
+            let mut lines = BufReader::new(peer).lines();
+            assert_eq!(events.recv().await.as_deref(), Some("connecting"));
+            let limit = match action {
+                "logout" => {
+                    timeout(Duration::from_secs(1), gateway.logout())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(crate::connections::active_login(&sandbox.dir)
+                        .unwrap()
+                        .unwrap()
+                        .1
+                        .is_none());
+                    1
+                }
+                "disconnect" => {
+                    timeout(Duration::from_secs(1), gateway.disconnect(Some("a")))
+                        .await
+                        .unwrap();
+                    1
+                }
+                _ => 12,
+            };
+            let result = timeout(Duration::from_secs(limit), dial)
+                .await
+                .map(|joined| joined.unwrap());
+            let eof = timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("no EOF after dropping the dial")
+                .unwrap();
+            assert_eq!(eof, None);
+            assert!(matches!(result, Ok(Err(_))), "dial outlived the watchdog");
+            let error = result.unwrap().unwrap_err();
+            if action != "timeout" {
+                assert!(error.starts_with("cancelled|"));
+            } else {
+                assert!(error.starts_with("timeout|"));
+                assert!(started.elapsed() >= Duration::from_secs(10));
+                assert_eq!(events.recv().await.unwrap(), format!("error:{error}"));
+            }
+            assert_eq!(events.recv().await, None);
+            assert!(gateway.signed_in().await.is_err());
+            assert!(gateway.send(Some("a"), "stale".into()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_current_socket_can_send_emit_or_release_keep_alive() {
+        let sandbox = crate::connections::tests::sandbox("gateway-ownership");
+        let gateway = Gateway::new(Arc::new(DebugLog::open(&sandbox.dir)), sandbox.dir.clone());
+        timeout(Duration::from_secs(5), async {
+            let mut pending = attempt(&gateway, Some("pending")).await;
+            assert!(read_headers(&mut pending.peer)
+                .await
+                .starts_with("GET /api/ws "));
+            let (mut a, mut first) = upgrade(attempt(&gateway, Some("a")).await).await;
+            assert!(pending
+                .dial
+                .await
+                .unwrap()
+                .unwrap_err()
+                .starts_with("cancelled|"));
+            assert_eq!(pending.peer.read(&mut [0]).await.unwrap(), 0);
+            let old = gateway.signed_in().await.unwrap();
+            let (mut b, mut second) = upgrade(attempt(&gateway, Some("b")).await).await;
+            assert_eq!(a.get_mut().read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(first.recv().await.as_deref(), Some("keep:false"));
+            assert_eq!(first.recv().await, None);
+
+            gateway.disconnect(Some("a")).await;
+            assert!(gateway.send(Some("a"), "old".into()).await.is_err());
+            assert_eq!(gateway.reauthenticate(&old).await.unwrap_err(), CANCELLED);
+            let mut state = gateway.state.lock().await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            assert!(!state.open(old.clone(), tx));
+            assert!(!state.frame(old.generation, "late"));
+            state.finish(old.generation, "error:late");
+            state.finish(old.generation, "closed");
+            drop(state);
+            gateway.send(Some("b"), "new".into()).await.unwrap();
+            assert_eq!(b.next().await.unwrap().unwrap().to_text().unwrap(), "new");
+            b.send(Message::Text("reply".into())).await.unwrap();
+            assert_eq!(second.recv().await.as_deref(), Some("frame:reply"));
+            let late_refresh = gateway.signed_in().await.unwrap();
+            gateway.disconnect(Some("b")).await;
+            gateway.disconnect(Some("b")).await;
+            assert_eq!(b.get_mut().read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(second.recv().await.as_deref(), Some("keep:false"));
+            assert_eq!(second.recv().await, None);
+            assert!(gateway.send(Some("b"), "stale".into()).await.is_err());
+
+            gateway.logout().await.unwrap();
+            assert!(gateway
+                .store_refreshed(&late_refresh, &late_refresh.login)
+                .await
+                .is_err());
+            assert!(crate::connections::active_login(&sandbox.dir)
+                .unwrap()
+                .unwrap()
+                .1
+                .is_none());
+
+            let (peer, mut smoke) = upgrade(attempt(&gateway, None).await).await;
+            drop(peer);
+            assert_eq!(smoke.recv().await.as_deref(), Some("keep:false"));
+            assert_eq!(smoke.recv().await.as_deref(), Some("closed"));
+            assert_eq!(smoke.recv().await, None);
+            assert!(gateway.send(None, "stale".into()).await.is_err());
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn a_side_call_waits_for_ready_and_reads_its_answer() {
@@ -1351,13 +1663,15 @@ mod tests {
             password: "pb".into(),
             ..Login::default()
         };
-        gateway.set_signed_in(Some("c_a".into()), old.clone()).await;
-        let (connection, _) = gateway.session().await;
+        let sign_in = |generation, id: &str, login: &Login| {
+            Session::new(generation, id.into(), login.clone()).unwrap()
+        };
+        secrets::save(&dir, Slot::Connection("c_a"), &old).unwrap();
+        gateway.state.lock().await.session = Some(sign_in(1, "c_a", &old));
+        let connection = gateway.signed_in().await.unwrap();
 
         // The user switches before the refresh for `c_a` comes back.
-        gateway
-            .set_signed_in(Some("c_b".into()), other.clone())
-            .await;
+        gateway.state.lock().await.session = Some(sign_in(2, "c_b", &other));
         let mut rotated = old.clone();
         rotated.access_token = "a-new".into();
         gateway
@@ -1372,18 +1686,22 @@ mod tests {
         assert!(secrets::load(&dir, Slot::Connection("c_b"))
             .unwrap()
             .is_none());
-        let (active, login) = gateway.session().await;
-        assert_eq!(active.as_deref(), Some("c_b"));
-        assert_eq!(login.unwrap().password, "pb");
+        let active = gateway.signed_in().await.unwrap();
+        assert_eq!(active.connection, "c_b");
+        assert_eq!(active.login.password, "pb");
 
         // Without a switch the in-memory login follows the refresh.
-        gateway.set_signed_in(Some("c_a".into()), old.clone()).await;
-        let (connection, _) = gateway.session().await;
+        secrets::save(&dir, Slot::Connection("c_a"), &old).unwrap();
+        gateway.state.lock().await.session = Some(sign_in(3, "c_a", &old));
+        let connection = gateway.signed_in().await.unwrap();
         gateway
             .store_refreshed(&connection, &rotated)
             .await
             .unwrap();
-        assert_eq!(gateway.signed_in().await.unwrap().access_token, "a-new");
+        assert_eq!(
+            gateway.signed_in().await.unwrap().login.access_token,
+            "a-new"
+        );
     }
 
     #[test]
@@ -1616,6 +1934,30 @@ mod tests {
         let text = frame.to_text().unwrap();
         assert!(text.contains("gateway.ready"));
         assert!(text.contains("session_authority"));
+
+        let sandbox = crate::connections::tests::sandbox("relay-host");
+        let dir = &sandbox.dir;
+        let host = crate::connections::remember(dir, &login).unwrap();
+        crate::connections::set_route(dir, "office").unwrap();
+        let gateway = Gateway::new(Arc::new(DebugLog::open(dir)), dir.clone());
+        let error = gateway.connect(None, |_| {}).await.unwrap_err();
+        assert!(error.starts_with("relay_unreachable|"));
+        assert!(gateway.send(None, "stale".into()).await.is_err());
+        let list = gateway.host_gateways().await.unwrap();
+        assert!(list["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "office"));
+        let other = Login {
+            username: "other".into(),
+            ..login
+        };
+        crate::connections::remember(dir, &other).unwrap();
+        assert!(gateway.host_gateways().await.is_err());
+        crate::connections::activate(dir, &host).unwrap();
+        gateway.logout().await.unwrap();
+        assert!(gateway.host_gateways().await.is_err());
     }
 
     #[tokio::test]

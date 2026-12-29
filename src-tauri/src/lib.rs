@@ -22,10 +22,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use debug_log::DebugLog;
-use gateway::Gateway;
+use gateway::{Event, Gateway};
 use secrets::{normalize_server, Login};
 
 struct AppState {
@@ -134,8 +134,8 @@ fn credentials_save(
 
 /// Sign out of the active connection. The connection stays saved.
 #[tauri::command]
-fn credentials_clear(state: State<'_, AppState>) -> Result<(), String> {
-    connections::forget_active(&state.dir)
+async fn credentials_clear(state: State<'_, AppState>) -> Result<(), String> {
+    state.gateway.logout().await
 }
 
 #[derive(Serialize)]
@@ -262,36 +262,60 @@ fn debug_set(state: State<'_, AppState>, enabled: bool) -> Result<DebugStatus, S
 }
 
 #[tauri::command]
-async fn gateway_connect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let (connection, login) = connections::active_login(&state.dir)?
-        .ok_or_else(|| "invalid_credentials|Sign in first".to_string())?;
-    let login = login.ok_or_else(|| "invalid_credentials|Sign in first".to_string())?;
+async fn gateway_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    socket_id: Option<String>,
+) -> Result<(), String> {
+    // smoke 沿用无参命令和原事件名，应用监听仅接收本次拨号的事件。
+    let suffix = match socket_id.as_deref() {
+        None => String::new(),
+        Some(id) if id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') => {
+            format!("/{id}")
+        }
+        Some(_) => return Err("invalid_connection|Invalid socket id".into()),
+    };
+    let frames = format!("gateway://frame{suffix}");
+    let states = format!("gateway://state{suffix}");
     state
         .gateway
-        .connect(app, connection.id, login, connection.route)
-        .await?;
-    // After the socket is up, not before: a service for a link that never opened
-    // would be a notification that lies. A failure is logged and does not drop
-    // the connection. It must also not escape as a pending JNI exception: that
-    // kills the process on the way out of this thread.
-    if let Err(error) = keep_alive::start() {
-        eprintln!("hermes-bot keep-alive: {error}");
-    }
+        .connect(socket_id, move |event| match event {
+            Event::Frame(text) => {
+                let _ = app.emit(&frames, text);
+            }
+            Event::State(status) => {
+                let _ = app.emit(&states, status);
+            }
+            Event::KeepAlive(on) => {
+                let result = if on {
+                    keep_alive::start()
+                } else {
+                    keep_alive::stop()
+                };
+                if let Err(error) = result {
+                    eprintln!("hermes-bot keep-alive: {error}");
+                }
+            }
+        })
+        .await
+}
+
+#[tauri::command]
+async fn gateway_disconnect(
+    state: State<'_, AppState>,
+    socket_id: Option<String>,
+) -> Result<(), String> {
+    state.gateway.disconnect(socket_id.as_deref()).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn gateway_disconnect(state: State<'_, AppState>) -> Result<(), String> {
-    state.gateway.disconnect().await;
-    if let Err(error) = keep_alive::stop() {
-        eprintln!("hermes-bot keep-alive: {error}");
-    }
-    Ok(())
-}
-
-#[tauri::command]
-async fn gateway_send(state: State<'_, AppState>, frame: String) -> Result<(), String> {
-    state.gateway.send(frame).await
+async fn gateway_send(
+    state: State<'_, AppState>,
+    socket_id: Option<String>,
+    frame: String,
+) -> Result<(), String> {
+    state.gateway.send(socket_id.as_deref(), frame).await
 }
 
 #[tauri::command]

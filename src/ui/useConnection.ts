@@ -167,8 +167,8 @@ export function useConnection(deps: ConnectionDeps) {
     clientRef.current = null;
   }, []);
 
-  // Rust owns one gateway. Finish a pending handshake before disconnecting,
-  // and finish that disconnect before the next identity can take its place.
+  // 注销先由 Rust 清凭据并取消握手，下一身份等待本次断开完成。
+  const nativeId = useRef<string | undefined>(undefined);
   const nativeGateway = useRef<Promise<unknown>>(Promise.resolve());
   const runNative = useCallback(<T>(command: () => Promise<T>) => {
     const next = nativeGateway.current.then(command, command);
@@ -176,16 +176,30 @@ export function useConnection(deps: ConnectionDeps) {
     return next;
   }, []);
 
+  const disconnect = useCallback(
+    (switching = false) => {
+      const id = nativeId.current;
+      nativeId.current = undefined;
+      const stop = () => disconnectTauri(id);
+      // 切换不清凭据，须直接中止正在等待升级的原生任务。
+      return switching && id ? stop() : runNative(stop);
+    },
+    [runNative],
+  );
+
   const dial = useCallback(async () => {
     const credentials = credentialsRef.current;
     let socket;
-    if (isTauri()) socket = await runNative(openTauriGateway);
-    else {
+    const id = isTauri() ? crypto.randomUUID() : undefined;
+    if (id) {
+      nativeId.current = id;
+      socket = await runNative(() => openTauriGateway(id, () => nativeId.current === id));
+    } else {
       if (!credentials) throw new ProtocolError("needs_login", "Sign in first.");
       const { serverUrl, username, password } = credentials;
       socket = await openBrowserGateway(serverUrl, username, password);
     }
-    if (stoppedRef.current) {
+    if (stoppedRef.current || (id && nativeId.current !== id)) {
       socket.close();
       return;
     }
@@ -204,7 +218,14 @@ export function useConnection(deps: ConnectionDeps) {
       });
       clientRef.current = client;
     }
-    await client.attach(socket);
+    try {
+      await client.attach(socket);
+    } catch (error) {
+      if (id && nativeId.current === id) {
+        await disconnect().catch((cause) => logRequestFailure("gateway_disconnect", cause));
+      }
+      throw error;
+    }
     if (stoppedRef.current) return;
     await depsRef.current.afterAttach(client);
     if (stoppedRef.current) return;
@@ -212,7 +233,7 @@ export function useConnection(deps: ConnectionDeps) {
     setStatus("open");
     setFailure(null);
     setPhase("chat");
-  }, [runNative]);
+  }, [runNative, disconnect]);
 
   const connectWith = useCallback(
     async (credentials?: Credentials, { nested = false } = {}): Promise<Failure | null> => {
@@ -431,8 +452,8 @@ export function useConnection(deps: ConnectionDeps) {
     saveLeftMarks(activeConnection(), liveMarks.current);
     if (!isTauri()) carryPreviewSignIn(credentialsRef.current);
     clientRef.current?.close();
-    return runNative(disconnectTauri);
-  }, [runNative]);
+    return disconnect(true);
+  }, [disconnect]);
 
   const switchGateway = useCallback(
     async (id: string) => {
@@ -527,11 +548,11 @@ export function useConnection(deps: ConnectionDeps) {
     if (isTauri()) {
       await Promise.all([
         import("@tauri-apps/api/core").then(({ invoke }) => invoke("credentials_clear")),
-        runNative(disconnectTauri),
+        disconnect(),
       ]);
       refreshConnections();
     }
-  }, [clearClient, refreshConnections, runNative]);
+  }, [clearClient, refreshConnections, disconnect]);
 
   return {
     clientRef,
