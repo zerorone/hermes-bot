@@ -151,7 +151,7 @@ fn sealed_path(dir: &Path, slot: Slot<'_>) -> PathBuf {
     }
 }
 
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg(not(any(target_os = "android", test)))]
 fn keyring_account(slot: Slot<'_>) -> String {
     match slot {
         Slot::Legacy => "login".into(),
@@ -359,16 +359,24 @@ fn load_file(dir: &Path, slot: Slot<'_>) -> Result<Option<Login>, String> {
 }
 
 fn remove_file(dir: &Path, slot: Slot<'_>) -> Result<(), String> {
-    let path = file_path(dir, slot);
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| format!("locked|{error}"))?;
+    match fs::remove_file(file_path(dir, slot)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("locked|{error}")),
     }
-    Ok(())
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", test)))]
 fn keyring_entry(slot: Slot<'_>) -> Result<keyring::Entry, String> {
     keyring::Entry::new("dev.hermes.bot", &keyring_account(slot)).map_err(|error| error.to_string())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+fn keyring_entry(_slot: Slot<'_>) -> Result<keyring::Entry, String> {
+    panic!(
+        "{} backend attempted to access the system keychain during a unit test",
+        backend()
+    )
 }
 
 #[cfg(not(target_os = "android"))]
@@ -486,14 +494,17 @@ pub fn load(dir: &Path, slot: Slot<'_>) -> Result<Option<Login>, String> {
 
 pub fn clear(dir: &Path, slot: Slot<'_>) -> Result<(), String> {
     let slot = checked(slot)?;
-    if backend() == "keystore" {
+    match backend().as_str() {
+        "file" => remove_file(dir, slot),
         #[cfg(target_os = "android")]
-        {
-            return crate::android_keystore::clear(&sealed_path(dir, slot));
-        }
+        "keystore" => crate::android_keystore::clear(&sealed_path(dir, slot)),
+        #[cfg(not(target_os = "android"))]
+        "keystore" => Err("locked|Android Keystore is only available on Android".into()),
+        // Attempt both removals even when the keychain is locked.
+        _ => clear_keyring(slot)
+            .map_err(|error| format!("locked|{error}"))
+            .and(remove_file(dir, slot)),
     }
-    let _ = clear_keyring(slot);
-    remove_file(dir, slot)
 }
 
 /// Where a saved sign-in actually is: `"keychain"` when the system keychain
@@ -564,6 +575,11 @@ mod tests {
         assert!(!rendered.contains("s3cret-value"));
         clear(&dir, Slot::Legacy).unwrap();
         assert!(load(&dir, Slot::Legacy).unwrap().is_none());
+        clear(&dir, Slot::Legacy).unwrap();
+        fs::create_dir(file_path(&dir, Slot::Legacy)).unwrap();
+        assert!(clear(&dir, Slot::Legacy)
+            .unwrap_err()
+            .starts_with("locked|"));
         match previous {
             Some(value) => unsafe { std::env::set_var("HERMES_CHAT_SECRET_BACKEND", value) },
             None => unsafe { std::env::remove_var("HERMES_CHAT_SECRET_BACKEND") },
