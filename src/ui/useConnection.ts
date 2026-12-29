@@ -76,14 +76,27 @@ function normalizeThrown(error: unknown): unknown {
   return error;
 }
 
-function changedIdentity(
-  previous: Credentials | null,
-  next: Credentials | undefined,
-  cloud: boolean,
-) {
-  if (cloud) return true;
-  if (!next) return false;
-  return !previous || next.serverUrl !== previous.serverUrl || next.username !== previous.username;
+interface Attempt {
+  lost: boolean;
+  stopped: () => boolean;
+  finish: () => void;
+}
+
+function useDialOwner() {
+  const owner = useRef<Attempt | null>(null);
+  const begin = useCallback(() => {
+    if (owner.current) return null;
+    const attempt: Attempt = {
+      lost: false,
+      stopped: () => owner.current !== attempt,
+      finish: () => {
+        if (owner.current === attempt) owner.current = null;
+      },
+    };
+    owner.current = attempt;
+    return attempt;
+  }, []);
+  return { owner, begin };
 }
 
 async function readTauriStatus(): Promise<{
@@ -112,7 +125,7 @@ export function useConnection(deps: ConnectionDeps) {
   const clientRef = useRef<HermesClient | null>(null);
   const credentialsRef = useRef<Credentials | null>(null);
   const stoppedRef = useRef(false);
-  const connectingRef = useRef(false);
+  const { owner, begin } = useDialOwner();
   const reconnectRef = useRef<() => Promise<void>>(async () => undefined);
   const [phase, setPhase] = useState<AppPhase>("boot");
   const phaseRef = useRef<AppPhase>("boot");
@@ -143,12 +156,6 @@ export function useConnection(deps: ConnectionDeps) {
     const left = takeLeftMarks(activeConnection());
     if (left) pendingNews.current = { ...left };
   };
-  const applySavedScope = async () => {
-    const status = await readTauriStatus();
-    if (stoppedRef.current) return false;
-    applyScope(status.connection_id, status.route);
-    return true;
-  };
   /** Saved connections of the installed app (independent hosts). */
   const [connectionBook, setConnectionBook] = useState<ConnectionBook>(EMPTY_BOOK);
   /** The connection to go back to from the sign-in form, if any. */
@@ -166,7 +173,23 @@ export function useConnection(deps: ConnectionDeps) {
     clientRef.current = null;
   }, []);
 
+  const resetIdentity = useCallback(() => {
+    if (!clientRef.current) return;
+    depsRef.current.beforeLeave();
+    clearClient();
+  }, [clearClient]);
+
+  const applySavedScope = async (attempt: Attempt, cloud = false) => {
+    const saved = await readTauriStatus();
+    if (attempt.stopped()) return false;
+    const previous = activeConnection();
+    applyScope(saved.connection_id, saved.route);
+    if (cloud || previous !== activeConnection()) resetIdentity();
+    return true;
+  };
+
   // 注销先由 Rust 清凭据并取消握手，下一身份等待本次断开完成。
+  const clearing = useRef<Promise<unknown> | null>(null);
   const nativeId = useRef<string | undefined>(undefined);
   const nativeGateway = useRef<Promise<unknown>>(Promise.resolve());
   const runNative = useCallback(<T>(command: () => Promise<T>) => {
@@ -186,86 +209,86 @@ export function useConnection(deps: ConnectionDeps) {
     [runNative],
   );
 
-  const dial = useCallback(async () => {
-    const credentials = credentialsRef.current;
-    let socket;
-    const id = isTauri() ? crypto.randomUUID() : undefined;
-    if (id) {
-      nativeId.current = id;
-      socket = await runNative(() => openTauriGateway(id, () => nativeId.current === id));
-    } else {
-      if (!credentials) throw new ProtocolError("needs_login", "Sign in first.");
-      const { serverUrl, username, password } = credentials;
-      socket = await openBrowserGateway(serverUrl, username, password);
-    }
-    if (stoppedRef.current || (id && nativeId.current !== id)) {
-      socket.close();
-      return;
-    }
-    let client = clientRef.current;
-    if (client) {
-      depsRef.current.onLinkLost();
-    } else {
-      client = depsRef.current.createClient();
-      client.onClose(() => {
-        if (stoppedRef.current) return;
+  const dial = useCallback(
+    async (attempt: Attempt) => {
+      const credentials = credentialsRef.current;
+      let socket;
+      const id = isTauri() ? crypto.randomUUID() : undefined;
+      if (id) {
+        nativeId.current = id;
+        socket = await runNative(() => openTauriGateway(id, () => nativeId.current === id));
+      } else {
+        if (!credentials) throw new ProtocolError("needs_login", "Sign in first.");
+        const { serverUrl, username, password } = credentials;
+        socket = await openBrowserGateway(serverUrl, username, password);
+      }
+      if (attempt.stopped()) {
+        socket.close();
+        return;
+      }
+      let client = clientRef.current;
+      if (client) {
         depsRef.current.onLinkLost();
-        // Keep the last visual. The gateway is gone, so the rows stay frozen
-        // until the link returns instead of dropping to idle or a stuck timer.
-        setStatus("reconnecting");
-        void reconnectRef.current();
-      });
-      clientRef.current = client;
-    }
-    try {
-      await client.attach(socket);
-    } catch (error) {
-      if (id && nativeId.current === id) {
-        await disconnect().catch((cause) => logRequestFailure("gateway_disconnect", cause));
+      } else {
+        client = depsRef.current.createClient();
+        client.onClose(() => {
+          if (clientRef.current !== client || stoppedRef.current) return;
+          if (owner.current) owner.current.lost = true;
+          depsRef.current.onLinkLost();
+          // Keep the last visual. The gateway is gone, so the rows stay frozen
+          // until the link returns instead of dropping to idle or a stuck timer.
+          setStatus("reconnecting");
+          void reconnectRef.current();
+        });
+        clientRef.current = client;
       }
-      throw error;
-    }
-    if (stoppedRef.current) return;
-    await depsRef.current.afterAttach(client);
-    if (stoppedRef.current) return;
-    client.assertAttached(socket);
-    setStatus("open");
-    setFailure(null);
-    setPhase("chat");
-  }, [runNative, disconnect]);
+      try {
+        await client.attach(socket);
+      } catch (error) {
+        if (id && nativeId.current === id) {
+          await disconnect().catch((cause) => logRequestFailure("gateway_disconnect", cause));
+        }
+        throw error;
+      }
+      if (attempt.stopped()) return;
+      await depsRef.current.afterAttach(client);
+      if (attempt.stopped()) return;
+      client.assertAttached(socket);
+      setStatus("open");
+      setFailure(null);
+      setPhase("chat");
+    },
+    [runNative, disconnect, owner],
+  );
 
-  const connectWith = useCallback(
-    async (credentials?: Credentials, { nested = false } = {}): Promise<Failure | null> => {
-      if (connectingRef.current && !nested) return null;
-      connectingRef.current = true;
-      stoppedRef.current = false;
-      if (clientRef.current && changedIdentity(credentialsRef.current, credentials, nested)) {
-        depsRef.current.beforeLeave();
-        clearClient();
-      }
+  const connect = useCallback(
+    async (attempt: Attempt, credentials?: Credentials): Promise<Failure | null> => {
       depsRef.current.onDial();
-      if (credentials) {
-        credentialsRef.current = credentials;
-        setServerUrl(credentials.serverUrl);
-        setUsername(credentials.username);
-        setAuthMode("password");
-      }
       setStatus(dialStatus);
       setFailure(null);
       try {
-        if (isTauri() && credentials) {
-          const { invoke } = await import("@tauri-apps/api/core");
-          await invoke<string>("credentials_save", {
-            serverUrl: credentials.serverUrl,
-            username: credentials.username,
-            password: credentials.password,
-          });
-          if (!(await applySavedScope())) return null;
+        if (credentials) {
+          const { serverUrl, username, password } = credentials;
+          if (isTauri()) {
+            const { invoke } = await import("@tauri-apps/api/core");
+            await clearing.current;
+            if (attempt.stopped()) return null;
+            await invoke<string>("credentials_save", { serverUrl, username, password });
+            if (!(await applySavedScope(attempt))) return null;
+          } else {
+            const previous = credentialsRef.current;
+            if (previous?.serverUrl !== serverUrl || previous.username !== username)
+              resetIdentity();
+          }
+          credentialsRef.current = credentials;
+          setServerUrl(serverUrl);
+          setUsername(username);
+          setAuthMode("password");
         }
-        await dial();
+        await dial(attempt);
         return null;
       } catch (error) {
-        if (stoppedRef.current) return null;
+        if (attempt.stopped()) return null;
         logRequestFailure("connect", error);
         const outcome = classifyDialFailure(error, "connect");
         if (outcome.kind === "feature") {
@@ -279,11 +302,19 @@ export function useConnection(deps: ConnectionDeps) {
         setStatus("closed");
         setPhase((current) => phaseAfterDialFailure(current, outcome.auth));
         return outcome.failure;
-      } finally {
-        if (!nested) connectingRef.current = false;
       }
     },
-    [dial, clearClient],
+    [dial, resetIdentity],
+  );
+
+  const connectWith = useCallback(
+    async (credentials?: Credentials) => {
+      const attempt = begin();
+      if (!attempt) return null;
+      stoppedRef.current = false;
+      return connect(attempt, credentials).finally(attempt.finish);
+    },
+    [begin, connect],
   );
 
   const connectCloud = useCallback(
@@ -295,69 +326,66 @@ export function useConnection(deps: ConnectionDeps) {
         setPhase("onboarding");
         return failure;
       }
-      if (connectingRef.current) {
+      const attempt = begin();
+      if (!attempt) {
         return { code: "oauth", detail: "Sign-in is already running." };
       }
-      connectingRef.current = true;
+      let recover = false;
       stoppedRef.current = false;
       const wasChat = phaseRef.current === "chat";
       setStatus(wasChat ? "reconnecting" : "connecting");
       setFailure(null);
       try {
         const { invoke } = await import("@tauri-apps/api/core");
+        await clearing.current;
+        if (attempt.stopped()) return "cancelled";
         const saved = await invoke<{ server_url: string; connection_id: string }>("cloud_sign_in", {
           serverUrl,
         });
-        if (!(await applySavedScope())) return "cancelled";
+        if (!(await applySavedScope(attempt, true))) return "cancelled";
         credentialsRef.current = null;
         setAuthMode("oauth");
         setServerUrl(saved.server_url);
         setUsername("");
-        const failure = await connectWith(undefined, { nested: true });
-        return stoppedRef.current ? "cancelled" : (failure ?? "connected");
+        const failure = await connect(attempt);
+        return attempt.stopped() ? "cancelled" : (failure ?? "connected");
       } catch (error) {
-        if (stoppedRef.current) return "cancelled";
+        if (attempt.stopped()) return "cancelled";
         const failure = connectFailure(normalizeThrown(error));
-        if (failure.code === "cancelled") {
-          setFailure(null);
-          setStatus(wasChat ? "open" : "closed");
-          return "cancelled";
+        recover = wasChat && attempt.lost;
+        if (!recover) setStatus(wasChat ? "open" : "closed");
+        if (failure.code === "cancelled") return "cancelled";
+        if (!wasChat) {
+          setFailure(failure);
+          setPhase("onboarding");
         }
-        if (wasChat) {
-          setStatus("open");
-          return failure;
-        }
-        setFailure(failure);
-        setStatus("closed");
-        setPhase("onboarding");
         return failure;
       } finally {
-        connectingRef.current = false;
+        attempt.finish();
+        if (recover) void reconnectRef.current();
       }
     },
-    [connectWith],
+    [begin, connect],
   );
 
   const reconnect = useCallback(async () => {
-    if (stoppedRef.current || connectingRef.current) return;
-    connectingRef.current = true;
+    if (stoppedRef.current) return;
+    const attempt = begin();
+    if (!attempt) return;
     try {
       const end = await reconnectLoop({
-        dial,
-        stopped: () => stoppedRef.current,
-        // A phone drops the link in a lift, a tunnel, a train. Wait with
-        // backoff and jitter instead of dialing without pause, and stay off the
-        // radio entirely while it reports no network: `online` will wake the
-        // visibility handler and dial for real.
-        wait: (attempt) =>
-          sleepUnlessStopped(planRetry(attempt, radioOnline()).delayMs, () => stoppedRef.current),
+        dial: () => dial(attempt),
+        stopped: attempt.stopped,
+        wait: (index) =>
+          sleepUnlessStopped(planRetry(index, radioOnline()).delayMs, attempt.stopped),
         onError: (error) => logRequestFailure("reconnect", error),
         onRetry: (failure) => {
-          if (stoppedRef.current) return;
+          if (attempt.stopped()) return;
           setFailure(failure);
           setStatus("reconnecting");
         },
       });
+      if (attempt.stopped()) return;
       if (end.kind === "feature") {
         depsRef.current.noteAction(end.method, end.error);
         setStatus("open");
@@ -369,9 +397,9 @@ export function useConnection(deps: ConnectionDeps) {
         setStatus("closed");
       }
     } finally {
-      connectingRef.current = false;
+      attempt.finish();
     }
-  }, [dial]);
+  }, [begin, dial]);
 
   reconnectRef.current = reconnect;
 
@@ -449,11 +477,12 @@ export function useConnection(deps: ConnectionDeps) {
   const leaveGateway = useCallback(() => {
     depsRef.current.beforeLeave();
     stoppedRef.current = true;
+    owner.current = null;
     saveLeftMarks(activeConnection(), liveMarks.current);
     if (!isTauri()) carryPreviewSignIn(credentialsRef.current);
     clientRef.current?.close();
     return disconnect(true);
-  }, [disconnect]);
+  }, [disconnect, owner]);
 
   const switchGateway = useCallback(
     async (id: string) => {
@@ -540,19 +569,23 @@ export function useConnection(deps: ConnectionDeps) {
 
   const logout = useCallback(async () => {
     stoppedRef.current = true;
+    owner.current = null;
     credentialsRef.current = null;
     carryPreviewSignIn(null);
     setStatus("closed");
     setPhase("onboarding");
     clearClient();
     if (isTauri()) {
-      await Promise.all([
-        import("@tauri-apps/api/core").then(({ invoke }) => invoke("credentials_clear")),
-        disconnect(),
-      ]);
+      // 即使断开先失败，后续保存也要等本次清除真正结束。
+      clearing.current ??= import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("credentials_clear"))
+        .finally(() => {
+          clearing.current = null;
+        });
+      await Promise.all([clearing.current, disconnect()]);
       refreshConnections();
     }
-  }, [clearClient, refreshConnections, disconnect]);
+  }, [clearClient, refreshConnections, disconnect, owner]);
 
   return {
     clientRef,

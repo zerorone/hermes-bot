@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openTauriGateway } from "../bridge/link";
 import { clearReturnTo, setReturnTo } from "../connections";
 import type { RpcRequest } from "../protocol/frames";
 import { useChat } from "./useChat";
@@ -35,7 +36,8 @@ const frame = (id: string, data: unknown) => emit(`gateway://frame/${id}`, JSON.
 const ready = { jsonrpc: "2.0", method: "event", params: { type: "gateway.ready" } };
 const replies: Record<string, unknown> = {
   "client.capabilities": {},
-  "profiles.list": { profiles: [] },
+  "profiles.list": { profiles: [{ name: "default" }] },
+  "prompt.submit": { status: "streaming" },
   "session.list": { sessions: [{ title: "Bot Chat", session_id: "b-stored" }] },
   "session.resume": { session_id: "b-live", messages: [] },
   "groups.capabilities": { methods: [] },
@@ -43,8 +45,12 @@ const replies: Record<string, unknown> = {
 
 async function reply(args: unknown) {
   const { socketId, frame: raw } = args as { socketId: string; frame: string };
-  const { id, method } = JSON.parse(raw) as RpcRequest;
-  await frame(socketId, { jsonrpc: "2.0", id, result: replies[method] });
+  const { id, method, params } = JSON.parse(raw) as RpcRequest;
+  const result =
+    method === "session.resume" && (params as { session_id: string }).session_id === "quote"
+      ? { session_id: "quote", messages: [] }
+      : replies[method];
+  await frame(socketId, { jsonrpc: "2.0", id, result });
 }
 
 /** The installed app, with two saved hosts and none signed in. */
@@ -110,7 +116,8 @@ function fakeApp(onCommand?: (cmd: string, args: unknown) => Promise<void>) {
         return book.active;
       }
       case "credentials_clear":
-        active.signed_out = true;
+        await onCommand?.(cmd, args);
+        book.connections.find((item) => item.id === book.active)!.signed_out = true;
         return null;
       case "credentials_status":
         if (active.auth === "oauth") await onCommand?.(cmd, args);
@@ -121,7 +128,7 @@ function fakeApp(onCommand?: (cmd: string, args: unknown) => Promise<void>) {
           auth: active.auth,
           has_session: !active.signed_out,
           connection_id: active.id,
-          route: "",
+          route: active.route,
           name: active.name,
           color: active.color,
         };
@@ -161,6 +168,160 @@ describe("switching saved connections", () => {
     host.remove();
     clearMocks();
     clearReturnTo();
+  });
+
+  async function bootSaved(onCommand: (cmd: string) => Promise<void>) {
+    let socketId = "";
+    const app = fakeApp(async (cmd, args) => {
+      await onCommand(cmd);
+      if (cmd === "gateway_connect") {
+        socketId = (args as { socketId: string }).socketId;
+        await frame(socketId, ready);
+      }
+      if (cmd === "gateway_send") await reply(args);
+    });
+    app.book.connections[0]!.signed_out = false;
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().status === "open", "saved login");
+    const drop = (state = "closed") => emit(`gateway://state/${socketId}`, state);
+    return { ...app, drop };
+  }
+
+  it("keeps stored history on reauthentication only for the same native connection and route", async () => {
+    let refused = false;
+    const app = await bootSaved(async (cmd) => {
+      if (cmd === "gateway_connect" && refused)
+        throw new Error("invalid_credentials|Sign in first");
+    });
+    await act(async () => {
+      await chat().openStoredSession({ id: "quote", title: "Quote", botChat: false });
+      await chat().send("private", [], "queue");
+      refused = true;
+      await app.drop();
+    });
+    await waitFor(() => chat().phase === "onboarding", "authentication refusal");
+    refused = false;
+    await act(async () => {
+      await app.signIn("a");
+    });
+    expect(chat().sessionId).toBe("quote");
+    expect(chat().queue.map((item) => item.text)).toEqual(["private"]);
+    await act(async () => {
+      await chat().send("continue");
+    });
+    const requests = app.calls
+      .filter((call) => call.cmd === "gateway_send")
+      .map((call) => JSON.parse((call.args as { frame: string }).frame) as RpcRequest);
+    expect(requests.filter((call) => call.method === "prompt.submit")).toMatchObject([
+      { params: { session_id: "quote", text: "continue" } },
+    ]);
+    app.book.connections[0]!.route = "other";
+    await act(async () => {
+      await app.signIn("a");
+    });
+    expect(chat().viewingStored).toBe(false);
+    expect(chat().queue).toEqual([]);
+  });
+
+  it("allows the next login during old backoff without reviving the old dial", async () => {
+    let attempts = 0;
+    const app = await bootSaved(async (cmd) => {
+      if (cmd === "gateway_connect" && ++attempts === 2) throw new Error("network|offline");
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        await app.drop("error:network");
+      });
+      expect(chat().failure?.code).toBe("network");
+      await act(async () => {
+        await chat().logout();
+        await app.signIn("b");
+      });
+      expect(app.book.active).toBe("b");
+      expect(chat().status).toBe("open");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      expect(attempts).toBe(3);
+      expect(chat().status).toBe("open");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["cancelled", "oauth"])(
+    "redials a link lost during cloud authorization (%s)",
+    async (code) => {
+      const app = await bootSaved(async (cmd) => {
+        if (cmd === "cloud_sign_in") {
+          await app.drop();
+          throw new Error(`${code}|refused`);
+        }
+      });
+      await act(async () => {
+        await expect(chat().connectCloud(cloudUrl)).resolves.toEqual(
+          code === "cancelled" ? code : { code, detail: "refused" },
+        );
+      });
+      expect(app.gatewayCalls().filter((cmd) => cmd === "gateway_connect")).toHaveLength(2);
+      expect(chat().status).toBe("open");
+      expect(chat().sessionId).toBe("b-live");
+    },
+  );
+
+  it("buffers native events until subscription and ignores late send failures after close", async () => {
+    let id = crypto.randomUUID();
+    const state = (value: string) => emit(`gateway://state/${id}`, value);
+    const events: string[] = [];
+    const handlers = {
+      onFrame: (value: string) => events.push(value),
+      onClose: () => events.push("lost"),
+    };
+    let reject!: () => void;
+    fakeApp(async (cmd) => {
+      if (cmd === "gateway_connect") {
+        await state("open");
+        await frame(id, ready);
+      }
+      if (cmd === "gateway_send") {
+        await new Promise<void>((resolve) => {
+          reject = resolve;
+        });
+        throw new Error("network");
+      }
+    });
+    const socket = await openTauriGateway(id, () => true);
+    await state("error:network");
+    socket.subscribe(handlers);
+    expect(events).toEqual([JSON.stringify(ready), "lost"]);
+    socket.close();
+    id = crypto.randomUUID();
+    const next = await openTauriGateway(id, () => true);
+    next.subscribe(handlers);
+    next.send("request");
+    next.close();
+    await act(async () => {
+      reject();
+      await state("closed");
+    });
+    expect(events).toEqual([JSON.stringify(ready), "lost", JSON.stringify(ready)]);
+  });
+
+  it("redials once on a native send rejection", async () => {
+    let fail = false;
+    const app = await bootSaved(async (cmd) => {
+      if (cmd === "gateway_send" && fail) {
+        fail = false;
+        throw new Error("network");
+      }
+    });
+    fail = true;
+    await act(async () => {
+      expect(await chat().send("/btw question")).toBe(false);
+    });
+    await waitFor(() => chat().status === "open", "redial after send failure");
+    expect(app.gatewayCalls().filter((cmd) => cmd === "gateway_connect")).toHaveLength(2);
   });
 
   it("opens the sign-in of a connection without its secret, with a way back", async () => {
@@ -226,11 +387,13 @@ describe("switching saved connections", () => {
   });
 
   it("finishes the old disconnect before dialing another identity", async () => {
+    let cleared!: () => void;
     let finish!: () => void;
     const app = fakeApp(async (cmd) => {
       if (cmd === "gateway_connect") throw new Error("invalid_credentials|Sign in first");
       await new Promise<void>((resolve) => {
-        finish = resolve;
+        if (cmd === "credentials_clear") cleared = resolve;
+        else finish = resolve;
       });
     });
     await act(async () => root.render(<Probe />));
@@ -244,7 +407,10 @@ describe("switching saved connections", () => {
     await act(async () => {
       login = app.signIn("b");
     });
+    expect(app.calls.map(({ cmd }) => cmd)).not.toContain("credentials_save");
+    await act(async () => cleared());
     expect(app.calls.map(({ cmd }) => cmd)).toContain("credentials_save");
+    expect(app.book.connections[1]!.signed_out).toBe(false);
     expect(app.gatewayCalls()).toEqual(["gateway_disconnect"]);
     await act(async () => {
       finish();

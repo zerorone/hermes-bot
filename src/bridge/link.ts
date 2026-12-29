@@ -87,29 +87,28 @@ export async function openTauriGateway(
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
   const buffer: string[] = [];
-  let handlers: FrameHandlers | null = null;
-  let closed: { code: number } | null = null;
-  let disposed = false;
-
-  const unframe = await listen<string>(`gateway://frame/${socketId}`, (event) => {
-    if (disposed) return;
-    if (handlers) handlers.onFrame(event.payload);
-    else buffer.push(event.payload);
-  });
+  let closed = false;
+  // 订阅前先收帧，主动释放后不再转发迟到的 IPC 回调。
+  let handlers: FrameHandlers | null = {
+    onFrame: (text) => buffer.push(text),
+    onClose: () => {
+      closed = true;
+    },
+  };
+  const lost = () => handlers?.onClose({ code: 1006 });
+  const unframe = await listen<string>(`gateway://frame/${socketId}`, ({ payload }) =>
+    handlers?.onFrame(payload),
+  );
   let unstate: (() => void) | undefined;
   const close = () => {
-    if (disposed) return;
-    disposed = true;
+    if (!handlers) return;
+    handlers = null;
     unframe();
     unstate?.();
   };
   try {
-    unstate = await listen<string>(`gateway://state/${socketId}`, (event) => {
-      if (disposed) return;
-      if (event.payload === "closed" || event.payload.startsWith("error")) {
-        closed = { code: 1006 };
-        handlers?.onClose(closed);
-      }
+    unstate = await listen<string>(`gateway://state/${socketId}`, ({ payload }) => {
+      if (payload === "closed" || payload.startsWith("error")) lost();
     });
     if (!current()) throw new ProtocolError("cancelled", "Gateway connection cancelled");
     await invoke("gateway_connect", { socketId });
@@ -117,19 +116,16 @@ export async function openTauriGateway(
     close();
     throw error;
   }
-
   return {
-    send(frame: string) {
-      void invoke("gateway_send", { socketId, frame }).catch(() => {
-        if (!disposed) handlers?.onClose({ code: 1006 });
-      });
+    send(frame) {
+      void invoke("gateway_send", { socketId, frame }).catch(lost);
     },
     close,
     subscribe(next) {
+      if (!handlers) return;
       handlers = next;
-      if (disposed) return;
       for (const text of buffer.splice(0)) next.onFrame(text);
-      if (closed) next.onClose(closed);
+      if (closed) lost();
     },
   };
 }
