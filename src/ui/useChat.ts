@@ -1044,7 +1044,7 @@ export function useChat() {
       replayGap: (id) => {
         if (client !== clientRef.current) return;
         const owner = switchGen.current;
-        void client
+        client
           .request<SessionSnapshot>("session.resume", {
             profile: profileRef.current,
             session_id: id,
