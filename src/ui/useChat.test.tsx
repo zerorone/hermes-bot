@@ -8,8 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WS from "ws";
 import { startMock } from "../../mock/gateway.mjs";
 import * as staging from "../attach/stage";
+import { INDICATOR_GRACE_MS } from "../chat/indicator";
 import { declinedValue, saveLoginAnswer } from "../chat/native";
 import { HermesClient } from "../protocol/client";
+import { RpcError } from "../protocol/frames";
 import { useChat } from "./useChat";
 
 // The page origin above and the mock port must match: the browser build talks to
@@ -196,6 +198,45 @@ describe("useChat against the mock gateway", () => {
     await waitFor((chat) => !chat.historyPending, "default history again");
     expect(chat().sessionId).toBe(defaultSession);
     expect(chat().items.map((item) => item.id)).toEqual(defaultItems);
+  });
+
+  it.each([
+    ["session.list", "pesquisa"],
+    ["profiles.list", "default"],
+  ])("blocks sending after %s fails until retry succeeds", async (method, profile) => {
+    await signIn();
+    const start = mock.state.calls.length;
+    const original = HermesClient.prototype.request;
+    const request = vi.spyOn(HermesClient.prototype, "request").mockImplementation(async function (
+      this: HermesClient,
+      name,
+      ...args
+    ) {
+      if (name === method) throw new RpcError({ code: 4001, message: "lookup refused" });
+      return original.call(this, name, ...args);
+    });
+    try {
+      if (method === "session.list") await run((chat) => chat.selectProfile(profile));
+      else await dropAndReconnect();
+      expect(request.mock.calls.filter(([name]) => name === method)).toHaveLength(2);
+    } finally {
+      request.mockRestore();
+    }
+    expect(chat().status).toBe("open");
+    expect(chat().profile).toBe(profile);
+    expect(chat().sessionId).toBeNull();
+    expect(chat().historyPending).toBe(false);
+    expect(chat().chatLookupFailed).toBe(true);
+    expect(chat().actionError).toContain(method);
+    expect(await run((chat) => chat.send("do not deliver"))).toBe(false);
+    await run((chat) => chat.retryChat());
+    expect(chat().sessionId).toBe(`s-bot-${profile}`);
+    expect(chat().chatLookupFailed).toBe(false);
+    expect(chat().actionError).toBe("");
+    const calls = mock.state.calls.slice(start);
+    expect(calls.some((call) => ["session.create", "prompt.submit"].includes(call.method))).toBe(
+      false,
+    );
   });
 
   it("sends a message and shows the streamed reply", async () => {
@@ -476,6 +517,41 @@ describe("useChat against the mock gateway", () => {
     expect(chat().phase).toBe("onboarding");
     expect(chat().status).toBe("closed");
     expect(chat().sessionId).toBeNull();
+  });
+
+  it("releases one queued prompt only after the idle grace period", async () => {
+    const events = vi.spyOn(HermesClient.prototype, "onEvent");
+    try {
+      await signIn();
+      const [receive] = events.mock.calls[0]!;
+      const session_id = chat().sessionId!;
+      const report = (running: boolean) =>
+        act(() => receive({ type: "session.info", session_id, payload: { running } }));
+      report(true);
+      await run((chat) => chat.send("next", [], "queue"));
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      report(false);
+      act(() => {
+        vi.advanceTimersByTime(INDICATOR_GRACE_MS - 1);
+      });
+      expect(chat().streaming).toBe(true);
+      expect(chat().queue.map((item) => item.text)).toEqual(["next"]);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(chat().streaming).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      events.mockRestore();
+    }
+    await waitFor(
+      (chat) => !chat.streaming && messages(chat, "assistant").includes("Got it: next"),
+      "the queued reply after idle",
+    );
+    expect(chat().queue).toEqual([]);
+    expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+      { params: { session_id: "s-bot-default", text: "next" } },
+    ]);
   });
 
   it("keeps an empty queue edit until the user fixes or removes it", async () => {
