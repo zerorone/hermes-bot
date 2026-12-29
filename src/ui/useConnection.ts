@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { disconnectTauri, isTauri, openBrowserGateway, openTauriGateway } from "../bridge/link";
+import {
+  disconnectTauri,
+  forgetBrowserSession,
+  isTauri,
+  openBrowserGateway,
+  openTauriGateway,
+} from "../bridge/link";
 import { planRetry, radioOnline, sleepUnlessStopped } from "../bridge/retry";
 import {
   classifyDialFailure,
@@ -451,6 +457,13 @@ export function useConnection(deps: ConnectionDeps) {
     return () => {
       cancelled = true;
       const attempt = owner.current;
+      if (!isTauri()) {
+        stoppedRef.current = true;
+        attempt?.finish();
+        forgetBrowserSession();
+        clientRef.current?.close();
+        clientRef.current = null;
+      }
       if (attempt?.cancelCloud) {
         attempt.finish();
         void attempt.cancelCloud().catch((error) => logRequestFailure("cancel_cloud_login", error));
@@ -496,7 +509,10 @@ export function useConnection(deps: ConnectionDeps) {
     const cancelCloud = owner.current?.cancelCloud;
     owner.current = null;
     saveLeftMarks(activeConnection(), liveMarks.current);
-    if (!isTauri()) carryPreviewSignIn(credentialsRef.current);
+    if (!isTauri()) {
+      forgetBrowserSession();
+      carryPreviewSignIn(credentialsRef.current);
+    }
     clientRef.current?.close();
     return Promise.all([cancelCloud?.(), disconnect(true)]);
   }, [disconnect, owner]);
@@ -588,6 +604,7 @@ export function useConnection(deps: ConnectionDeps) {
     stoppedRef.current = true;
     owner.current = null;
     credentialsRef.current = null;
+    if (!isTauri()) forgetBrowserSession();
     carryPreviewSignIn(null);
     setStatus("closed");
     setPhase("onboarding");

@@ -4,8 +4,9 @@
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startMock } from "../../mock/gateway.mjs";
+import { HermesClient } from "../protocol/client";
 import { App } from "./App";
 import { installOverlayEscape, resetOverlayState } from "./overlays";
 
@@ -329,9 +330,7 @@ describe("App against the mock gateway", () => {
     );
   });
 
-  it("titles the header with the conversation opened from the panel", async () => {
-    await demoSignIn();
-    expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
+  async function openNotebookFiles() {
     await click(get("panel-toggle"));
     await waitFor(() => find("history-list") !== null, "the conversation list");
     await waitFor(
@@ -340,11 +339,79 @@ describe("App against the mock gateway", () => {
     );
     await click(get("session-s-files").querySelector("button")!);
     await waitFor(() => find("history-back") !== null, "the stored conversation");
+  }
+
+  async function attachUrl(url: string) {
+    await click(get("attach-open"));
+    await click(page("attach-url"));
+    const input = page("attach-url-input") as HTMLInputElement;
+    await type(input, url);
+    await submit(input.form!);
+    expect(get("attach-chips").textContent).toContain(url);
+  }
+
+  it("titles the header with the conversation opened from the panel", async () => {
+    await demoSignIn();
+    expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
+    await openNotebookFiles();
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Notebook files");
 
     await click(get("history-back"));
     await waitFor(() => find("history-back") === null, "the bot chat");
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
+  });
+
+  it.each([false, true])("late submit clears only sent draft (edit=%s)", async (edit) => {
+    await demoSignIn();
+    const composer = () => get("composer") as HTMLTextAreaElement;
+    await waitFor(() => !composer().disabled, "the composer to enable");
+    const [draft, urlA, urlB] = ["draft alpha", "https://example.test/a", "https://example.test/b"];
+    await type(composer(), draft);
+    await attachUrl(urlA);
+    const orig = HermesClient.prototype.submitPrompt;
+    let acked = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = vi
+      .spyOn(HermesClient.prototype, "submitPrompt")
+      .mockImplementationOnce(async function (this: HermesClient, params) {
+        const res = await orig.call(this, params);
+        acked = true;
+        await gate;
+        return res;
+      });
+    try {
+      await submit(composer().form!);
+      await waitFor(() => acked, "prompt.submit ack");
+      await openNotebookFiles();
+      await click(get("panel-close"));
+      expect(find("side-panel")).toBeNull();
+      await waitFor(
+        () => !composer().disabled && !(get("attach-open") as HTMLButtonElement).disabled,
+        "the resumed composer to enable",
+      );
+      if (edit) {
+        await type(composer(), `${draft}!`);
+        await type(composer(), draft);
+        await attachUrl(urlB);
+      }
+      await act(async () => {
+        release();
+        await gate;
+      });
+      await waitFor(() => !(find("attach-chips")?.textContent ?? "").includes(urlA), "clear urlA");
+      const chips = find("attach-chips")?.textContent ?? "";
+      expect(chips).not.toContain(urlA);
+      expect(composer().value).toBe(edit ? draft : "");
+      if (edit) expect(chips).toContain(urlB);
+      else expect(find("attach-chips")).toBeNull();
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      spy.mockRestore();
+    }
   });
 
   it("keeps a scheduled task to its switch and run, with the rest in a menu", async () => {

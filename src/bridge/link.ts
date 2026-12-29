@@ -19,12 +19,47 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-let sessionBase = "";
-let sessionJar: CookieJar | null = null;
+interface BrowserSession {
+  baseUrl: string;
+  jar: CookieJar;
+  signal: AbortSignal;
+}
 
-export function rememberSession(baseUrl: string, jar: CookieJar): void {
-  sessionBase = baseUrl;
-  sessionJar = jar;
+let browser: { controller: AbortController; session?: BrowserSession } | null = null;
+
+export function forgetBrowserSession(): void {
+  const previous = browser;
+  browser = null;
+  previous?.controller.abort();
+}
+
+function signedIn(): BrowserSession {
+  if (!browser?.session) throw new ProtocolError("unauthorized", "Sign in first.");
+  return browser.session;
+}
+
+function checkActive(signal: AbortSignal): void {
+  if (signal.aborted) throw new ProtocolError("cancelled", "Gateway connection cancelled");
+}
+
+function sessionFetch(signal: AbortSignal) {
+  return (input: string, init?: RequestInit) => fetch(input, { ...init, signal });
+}
+
+function browserTicket({ baseUrl, jar, signal }: BrowserSession, route: string) {
+  const mint = route ? mintRelayTicket : mintGatewayTicket;
+  return mint(baseUrl, jar, sessionFetch(signal));
+}
+
+function dialBrowser({ baseUrl, signal }: BrowserSession, route: string, ticket: string) {
+  // 取消时响应体可能已读完，拨号前仍须核对归属。
+  checkActive(signal);
+  if (route) {
+    const url = new URL(gatewayWebSocketUrl(apiBase(baseUrl, route)));
+    url.searchParams.set("relay_ticket", ticket);
+    return openBrowserSocket(url.toString(), [GATEWAY_PROTOCOL]);
+  }
+  return openBrowserSocket(gatewayWebSocketUrl(baseUrl), websocketProtocols(ticket));
 }
 
 export async function openBrowserGateway(
@@ -32,19 +67,23 @@ export async function openBrowserGateway(
   username: string,
   password: string,
 ): Promise<FrameSocket> {
-  const jar = await passwordLogin(baseUrl, username, password);
-  rememberSession(baseUrl, jar);
+  forgetBrowserSession();
+  const controller = new AbortController();
+  browser = { controller };
+  const { signal } = controller;
   const route = relayRoute();
-  if (route) {
-    // Another gateway on this host: the host admits the socket with its own
-    // relay ticket in the query and adds that gateway's credential itself.
-    const { ticket } = await mintRelayTicket(baseUrl, jar);
-    const url = new URL(gatewayWebSocketUrl(apiBase(baseUrl, route)));
-    url.searchParams.set("relay_ticket", ticket);
-    return openBrowserSocket(url.toString(), [GATEWAY_PROTOCOL]);
+  try {
+    const jar = await passwordLogin(baseUrl, username, password, sessionFetch(signal));
+    checkActive(signal);
+    const session = { baseUrl, jar, signal };
+    const { ticket } = await browserTicket(session, route);
+    const socket = dialBrowser(session, route, ticket);
+    browser.session = session;
+    return socket;
+  } catch (error) {
+    checkActive(signal);
+    throw error;
   }
-  const { ticket } = await mintGatewayTicket(baseUrl, jar);
-  return openBrowserSocket(gatewayWebSocketUrl(baseUrl), websocketProtocols(ticket));
 }
 
 export async function renameProfileOnServer(
@@ -72,8 +111,21 @@ export async function renameProfileOnServer(
       throw new ProtocolError("http", message);
     }
   }
-  if (!sessionJar || !sessionBase) throw new ProtocolError("unauthorized", "Sign in first.");
-  return patchProfileName(apiBase(sessionBase), sessionJar, name, newName);
+  const { baseUrl, jar, signal } = signedIn();
+  try {
+    const result = await patchProfileName(
+      apiBase(baseUrl),
+      jar,
+      name,
+      newName,
+      sessionFetch(signal),
+    );
+    checkActive(signal);
+    return result;
+  } catch (error) {
+    checkActive(signal);
+    throw error;
+  }
 }
 
 /**
@@ -155,23 +207,24 @@ export async function sideCall<T = unknown>(
       throw sideError(error);
     }
   }
-  if (!sessionJar || !sessionBase) throw new ProtocolError("unauthorized", "Sign in first.");
-  let socket: FrameSocket;
-  if (route) {
-    const { ticket } = await mintRelayTicket(sessionBase, sessionJar);
-    const url = new URL(gatewayWebSocketUrl(apiBase(sessionBase, route)));
-    url.searchParams.set("relay_ticket", ticket);
-    socket = openBrowserSocket(url.toString(), [GATEWAY_PROTOCOL]);
-  } else {
-    const { ticket } = await mintGatewayTicket(sessionBase, sessionJar);
-    socket = openBrowserSocket(gatewayWebSocketUrl(sessionBase), websocketProtocols(ticket));
-  }
+  const session = signedIn();
+  const { signal } = session;
   const { HermesClient } = await import("../protocol/client");
   const client = new HermesClient(30000);
+  const close = () => client.close();
   try {
+    checkActive(signal);
+    const { ticket } = await browserTicket(session, route);
+    const socket = dialBrowser(session, route, ticket);
+    signal.addEventListener("abort", close);
     await client.attach(socket);
+    checkActive(signal);
     return await client.request<T>(method, params);
+  } catch (error) {
+    checkActive(signal);
+    throw error;
   } finally {
+    signal.removeEventListener("abort", close);
     client.close();
   }
 }

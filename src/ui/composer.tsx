@@ -114,6 +114,11 @@ export function Composer(props: {
   const formRef = useRef<HTMLFormElement>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  const textVersion = useRef(0);
+  const editText = (next: string | ((current: string) => string)) => {
+    textVersion.current += 1;
+    setText(next);
+  };
   const outside = useOutsideOverlay(formRef);
   const filesInput = useRef<HTMLInputElement>(null);
   const imagesInput = useRef<HTMLInputElement>(null);
@@ -125,7 +130,7 @@ export function Composer(props: {
     serverUrl: props.serverUrl,
     profile: props.profile,
     onText: (spoken) => {
-      setText((current) => joinTranscript(current, spoken));
+      editText((current) => joinTranscript(current, spoken));
       setHint("");
       // On a phone the keyboard would cover the thread; the words are already in the field.
       if (!android) window.setTimeout(() => box.current?.focus(), 0);
@@ -273,22 +278,34 @@ export function Composer(props: {
         busy.current = true;
         const next = text;
         const attached = drafts;
+        const sentVersion = textVersion.current;
+        const sentIds = new Set(attached.map((draft) => draft.id));
+        setMenu(false);
+        setModes(false);
+        setHint("");
         try {
           const sent = await props.onSend(next, attached, mode);
           if (sent) {
-            setText("");
-            setDrafts((current) => {
-              for (const draft of current)
-                if (draft.previewUrl) URL.revokeObjectURL(draft.previewUrl);
-              return [];
-            });
-            setMenu(false);
-            setModes(false);
-            setSlash([]);
-            setMatches([]);
-            setSlashDismissed(null);
-            setMentionDismissed(false);
-            setHint("");
+            if (textVersion.current === sentVersion) {
+              setText("");
+              setSlash([]);
+              setMatches([]);
+              setSlashDismissed(null);
+              setMentionDismissed(false);
+            }
+            if (sentIds.size > 0) {
+              setDrafts((current) => {
+                const kept: ComposerDraft[] = [];
+                for (const draft of current) {
+                  if (sentIds.has(draft.id)) {
+                    if (draft.previewUrl) URL.revokeObjectURL(draft.previewUrl);
+                  } else {
+                    kept.push(draft);
+                  }
+                }
+                return kept;
+              });
+            }
           }
         } finally {
           busy.current = false;
@@ -631,7 +648,7 @@ export function Composer(props: {
         }}
         onChange={(event) => {
           const next = event.target.value;
-          setText(next);
+          editText(next);
           if (slashDismissed !== null && slashDismissed !== next) setSlashDismissed(null);
           setMentionDismissed(false);
         }}
@@ -672,7 +689,7 @@ export function Composer(props: {
                 type="button"
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {
-                  setText(`${item.name} `);
+                  editText(`${item.name} `);
                   setSlash([]);
                   setSlashDismissed(null);
                 }}
@@ -694,7 +711,7 @@ export function Composer(props: {
                 onClick={() => {
                   const caret = box.current?.selectionStart ?? text.length;
                   const next = insertCompletion(text, caret, item.text);
-                  setText(next.text);
+                  editText(next.text);
                   setMatches([]);
                   setMentionDismissed(false);
                 }}
@@ -1014,7 +1031,7 @@ export function Composer(props: {
                   type="button"
                   data-testid={`snippet-${snippet.id}`}
                   onClick={() => {
-                    setText((current) =>
+                    editText((current) =>
                       current.trim()
                         ? `${current.trim()}\n\n${t(snippet.textKey)}`
                         : t(snippet.textKey),

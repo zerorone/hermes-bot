@@ -152,6 +152,8 @@ export function App() {
   const jumpRoom = useRef<() => void>(() => undefined);
   const dropAttach = useRef<(files: File[]) => void>(() => undefined);
   const [dropping, setDropping] = useState(false);
+  const activeView = useRef("");
+  activeView.current = [chat.surface, chat.profile, chat.sessionId, chat.roomId].join("\0");
   useEffect(() => {
     setQuote(null);
   }, [chat.profile, chat.roomId, chat.surface]);
@@ -801,11 +803,18 @@ export function App() {
                     onRemoveQueue={chat.removeQueue}
                     onSlash={(query) => chat.completeSlash(query)}
                     onSend={async (text, drafts, mode) => {
-                      const body = mode && mode !== "send" ? text : composeOutgoing(text, quote);
+                      const sentQuote = quote;
+                      const sentView = activeView.current;
+                      const body =
+                        mode && mode !== "send" ? text : composeOutgoing(text, sentQuote);
                       const sent = await chat.send(body, drafts, mode);
                       if (sent) {
-                        setQuote(null);
-                        (chat.surface === "room" ? jumpRoom : jumpBot).current();
+                        if (sentQuote) {
+                          setQuote((current) => (current === sentQuote ? null : current));
+                        }
+                        if (activeView.current === sentView) {
+                          (chat.surface === "room" ? jumpRoom : jumpBot).current();
+                        }
                       }
                       return sent;
                     }}

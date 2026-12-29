@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WS from "ws";
 import { startMock } from "../../mock/gateway.mjs";
 import * as staging from "../attach/stage";
+import { renameProfileOnServer, sideCall } from "../bridge/link";
 import { INDICATOR_GRACE_MS } from "../chat/indicator";
 import { declinedValue, saveLoginAnswer } from "../chat/native";
 import { HermesClient } from "../protocol/client";
@@ -192,6 +193,73 @@ describe("useChat against the mock gateway", () => {
     expect(messages(chat(), "user")).toContain("Hi, what can you do?");
   });
 
+  it("stops a late browser login before ticket minting and forgets the target on logout", async () => {
+    const send = globalThis.fetch.bind(globalThis);
+    const requests: string[] = [];
+    let release!: () => void;
+    let phase = "first";
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let paused = false;
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const response = await send(input, init);
+      if (phase === "first" && url.pathname === "/auth/password-login" && response.ok) {
+        paused = true;
+        await gate;
+      }
+      if (url.pathname.endsWith("socket-ticket") || init?.method === "PATCH") {
+        requests.push(`${phase} ${url.pathname} ${init?.credentials} ${response.status}`);
+      }
+      return response;
+    });
+    try {
+      let late!: Promise<unknown>;
+      act(() => {
+        late = chat().connectWith({ serverUrl: ORIGIN, username: "demo", password: "demo" });
+      });
+      await waitFor(() => paused, "first login response");
+      await run((chat) => chat.logout());
+      phase = "second";
+      expect(await signIn()).toBeNull();
+      expect(chat().status).toBe("open");
+      phase = "late";
+      await act(async () => {
+        release();
+        await late;
+      });
+      expect(chat().status).toBe("open");
+      phase = "current";
+      await renameProfileOnServer("default", "Current");
+      await run((chat) => chat.logout());
+      phase = "after logout";
+      const refused = await renameProfileOnServer("default", "Unexpected").then(
+        () => false,
+        (error: unknown) => (error as { code?: string }).code === "unauthorized",
+      );
+      expect({ requests, refused }).toEqual({
+        requests: [
+          "second /api/webapp/socket-ticket include 200",
+          "current /api/profiles/default include 200",
+        ],
+        refused: true,
+      });
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+  });
+
+  it.each(["leave", "unmount"])("stops browser relay calls on %s", async (end) => {
+    await signIn();
+    const list = () => sideCall("homelab", "profiles.list", {});
+    await expect(list()).resolves.toMatchObject({ profiles: [{ display_name: "Atlas" }] });
+    if (end === "leave") await run((chat) => chat.switchGateway("homelab"));
+    else await act(async () => root.unmount());
+    await expect(list()).rejects.toMatchObject({ code: "unauthorized" });
+  });
+
   it("switches bots and keeps each bot's transcript apart", async () => {
     await signIn();
     await waitFor((chat) => !chat.historyPending, "default history");
@@ -261,6 +329,80 @@ describe("useChat against the mock gateway", () => {
     );
   });
 
+  it("reports an opening failure after profile lookup advances the session generation", async () => {
+    await failLookup("session.list", async () => {
+      expect(await signIn()).toBeNull();
+    });
+    expect(chat().chatLookupFailed).toBe(true);
+    expect(chat().actionError).toContain("session.list");
+    await run((chat) => chat.retryChat());
+    expect(chat().sessionId).toBe("s-bot-default");
+    expect(chat().actionError).toBe("");
+  });
+
+  it.each(["success", "failure"])("ignores a late first profile lookup %s", async (outcome) => {
+    await signIn();
+    const next = await oldQuote();
+    await run((chat) => chat.startConversation("Previous record"));
+    const profiles = chat().profiles;
+    const original = HermesClient.prototype.request;
+    const request = vi
+      .spyOn(HermesClient.prototype, "request")
+      .mockImplementationOnce(async function (this: HermesClient, method, params) {
+        const result =
+          outcome === "success" ? await original.call(this, method, params) : undefined;
+        await chat().openStoredSession(next);
+        if (outcome === "failure") throw new RpcError({ code: 4001, message: "lookup refused" });
+        return result;
+      });
+    try {
+      await run((chat) => chat.retryChat());
+      expect(request.mock.calls.filter(([name]) => name === "profiles.list")).toHaveLength(1);
+      expect(chat().sessionId).toBe(next.id);
+      expect(chat().profiles).toBe(profiles);
+      expect(chat().actionError).toBe("");
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("keeps late profile retry errors off the newly opened record", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const first = rows.find((row) => row.title === "Old quote")!;
+    const next = rows.find((row) => row.title === "Notebook files")!;
+    await run((chat) => chat.openStoredSession(first));
+    await failLookup("profiles.list", async () => {
+      expect(await signIn()).toBeNull();
+    });
+    expect(chat().chatLookupFailed).toBe(true);
+    expect(chat().actionError).toContain("profiles.list");
+
+    const refusal = new RpcError({ code: 4001, message: "lookup refused" });
+    const request = vi
+      .spyOn(HermesClient.prototype, "request")
+      .mockRejectedValueOnce(refusal)
+      .mockImplementationOnce(async () => {
+        await chat().openStoredSession(next);
+        throw refusal;
+      });
+    try {
+      await run((chat) => chat.retryChat());
+      expect(request.mock.calls.slice(0, 2)).toMatchObject([
+        ["profiles.list", {}],
+        ["profiles.list", { include_sessions: false }],
+      ]);
+      expect(chat().sessionId).toBe(next.id);
+      expect(chat()).toMatchObject({
+        historyPending: false,
+        chatLookupFailed: false,
+        actionError: "",
+      });
+    } finally {
+      request.mockRestore();
+    }
+  });
+
   it("sends a message and shows the streamed reply", async () => {
     await signIn();
     await waitFor((chat) => !chat.historyPending, "history");
@@ -297,6 +439,34 @@ describe("useChat against the mock gateway", () => {
     error: "",
     uploadedPath: "/uploads/note.txt",
   } as const;
+
+  it("acknowledges a submitted prompt after switching without clearing the new error", async () => {
+    await signIn();
+    const next = await oldQuote();
+    const previous = chat().sessionId;
+    const original = HermesClient.prototype.submitPrompt;
+    const submit = vi
+      .spyOn(HermesClient.prototype, "submitPrompt")
+      .mockImplementationOnce(async function (this: HermesClient, params) {
+        const receipt = await original.call(this, params);
+        await chat().openStoredSession(next);
+        chat().noteAction("current", new Error("keep this"));
+        return receipt;
+      });
+    try {
+      const sent = await run((chat) => chat.send("already submitted"));
+      expect(chat().sessionId).toBe(next.id);
+      expect(chat().actionError).toContain("keep this");
+      expect(await run((chat) => chat.retryLive())).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+        { params: { session_id: previous, text: "already submitted" } },
+      ]);
+      expect(sent).toBe(true);
+    } finally {
+      submit.mockRestore();
+    }
+  });
 
   it("keeps retry with its original generation on a late submit failure", async () => {
     await signIn();

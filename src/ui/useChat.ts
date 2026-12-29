@@ -911,20 +911,24 @@ export function useChat() {
   const loadProfiles = useCallback(
     async (client: HermesClient) => {
       const generation = switchGen.current;
-      let result: { profiles: ProfileRow[] };
+      const isCurrent = () => client === clientRef.current && switchGen.current === generation;
+      let rows: ProfileRow[];
       try {
-        result = await client.request<{ profiles: ProfileRow[] }>("profiles.list", {});
+        const result = await client.request<{ profiles: ProfileRow[] }>("profiles.list", {});
+        rows = result.profiles ?? [];
       } catch (error) {
+        if (!isCurrent()) return;
         logRequestFailure("profiles.list", error);
-        result = await client.request<{ profiles: ProfileRow[] }>("profiles.list", {
-          include_sessions: false,
-        });
+        try {
+          rows = await listProfiles<ProfileRow>(client);
+        } catch (retryError) {
+          if (!isCurrent()) return;
+          throw retryError;
+        }
       }
-      if (client !== clientRef.current) return;
-      const rows = result.profiles ?? [];
+      if (!isCurrent()) return;
       setProfiles(rows);
       void refreshBotPreviews(client, rows).then(() => settleNews("bots"));
-      if (switchGen.current !== generation) return;
       const current = rows.find((row) => row.name === profileRef.current);
       const selected = selectedRef.current;
       if (selected) {
@@ -1464,8 +1468,7 @@ export function useChat() {
           );
           onSubmit();
           await client.submitPrompt({ profile: profileRef.current, session_id: id, text: body });
-          if (switchGen.current !== generation) return false;
-          setActionError("");
+          if (switchGen.current === generation) setActionError("");
           return true;
         } catch (error) {
           if (switchGen.current !== generation) return false;
