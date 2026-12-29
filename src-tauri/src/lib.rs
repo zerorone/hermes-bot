@@ -215,6 +215,17 @@ struct CloudSignIn {
     connection_id: String,
 }
 
+// Reserve the attempt before the async browser command can be delayed by the runtime.
+#[tauri::command]
+fn begin_cloud_login(login_id: String) {
+    connections::begin_cloud(login_id);
+}
+
+#[tauri::command]
+fn cancel_cloud_login(login_id: String) {
+    connections::cancel_cloud(&login_id);
+}
+
 /// Open the system browser and finish native PKCE against the pasted dashboard.
 /// Tokens land in the same secret store as a password. The socket is not opened here.
 #[tauri::command]
@@ -222,6 +233,7 @@ async fn cloud_sign_in(
     app: AppHandle,
     state: State<'_, AppState>,
     server_url: String,
+    login_id: String,
 ) -> Result<CloudSignIn, String> {
     let server_url = normalize_server(&server_url)?;
     let dir = state.dir.clone();
@@ -237,7 +249,7 @@ async fn cloud_sign_in(
     .await?;
     let login = tokens.into_login(server_url);
     let saved = login.server_url.clone();
-    let connection_id = connections::remember(&dir, &login)?;
+    let connection_id = connections::commit_login(&dir, &login, Some(&login_id))?;
     Ok(CloudSignIn {
         server_url: saved,
         connection_id,
@@ -586,6 +598,8 @@ macro_rules! hermes_handler {
             connections_disconnect,
             host_gateways,
             gateway_select,
+            begin_cloud_login,
+            cancel_cloud_login,
             cloud_sign_in,
             debug_status,
             debug_set,

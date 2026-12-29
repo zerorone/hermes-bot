@@ -420,6 +420,43 @@ describe("switching saved connections", () => {
     expect(chat().failure?.code).toBe("invalid_credentials");
   });
 
+  it("cancels the pending native cloud login when leaving without a socket", async () => {
+    let release!: () => void;
+    const app = fakeApp(async (cmd) => {
+      if (cmd !== "cloud_sign_in") return;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      throw new Error("cancelled|Sign-in superseded");
+    });
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().phase === "onboarding", "the sign-in form");
+    let late!: Promise<unknown>;
+    act(() => {
+      late = chat().connectCloud(cloudUrl);
+    });
+    await waitFor(() => !!release, "the browser sign-in");
+    try {
+      await act(async () => chat().startNewConnection());
+      const commands = app.calls.filter(({ cmd }) => cmd.includes("cloud"));
+      expect(commands.map(({ cmd }) => cmd)).toEqual([
+        "begin_cloud_login",
+        "cloud_sign_in",
+        "cancel_cloud_login",
+      ]);
+      const id = (commands[0]!.args as { loginId: string }).loginId;
+      expect(id).toBeTruthy();
+      expect(commands[1]?.args).toEqual({ loginId: id, serverUrl: cloudUrl });
+      expect(commands[2]?.args).toEqual({ loginId: id });
+    } finally {
+      release();
+      await act(async () => {
+        await expect(late).resolves.toBe("cancelled");
+      });
+    }
+    expect(app.gatewayCalls()).toEqual(["gateway_disconnect"]);
+  });
+
   it("switches by activating the other connection", async () => {
     const app = fakeApp();
     await act(async () => root.render(<Probe />));

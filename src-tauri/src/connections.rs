@@ -10,9 +10,10 @@
 //! moves it into a connection named "Padrão" and only then removes the old
 //! entry, so a failure part way never loses the sign-in.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +31,48 @@ pub const PALETTE: [&str; 8] = [
 ];
 
 /// Read-modify-write of the book happens from several command threads.
-static LOCK: Mutex<()> = Mutex::new(());
+static LOCK: Mutex<Access> = Mutex::new(Access {
+    cloud: None,
+    logins: BTreeMap::new(),
+});
+
+pub type LoginLock = Arc<tokio::sync::Mutex<()>>;
+const CANCELLED: &str = "cancelled|Sign-in superseded";
+
+struct Access {
+    cloud: Option<String>,
+    // Only live dials and HTTP calls keep a login alive across reconnects.
+    logins: BTreeMap<String, Weak<tokio::sync::Mutex<()>>>,
+}
+
+fn access() -> MutexGuard<'static, Access> {
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Access {
+    fn login(&mut self, id: &str) -> LoginLock {
+        if let Some(lock) = self.logins.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        self.logins.retain(|_, lock| lock.strong_count() != 0);
+        let lock = LoginLock::default();
+        self.logins.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn owns(&self, id: &str, owner: &LoginLock) -> bool {
+        self.logins
+            .get(id)
+            .is_some_and(|lock| lock.ptr_eq(&Arc::downgrade(owner)))
+    }
+
+    fn saved(&self, dir: &Path, id: &str, owner: &LoginLock) -> Result<Login, String> {
+        if !self.owns(id, owner) {
+            return Err(CANCELLED.into());
+        }
+        secrets::load(dir, Slot::Connection(id))?.ok_or_else(|| CANCELLED.into())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
@@ -239,12 +281,12 @@ fn open_locked(dir: &Path) -> Result<Book, String> {
 
 fn with_book<T>(
     dir: &Path,
-    body: impl FnOnce(&mut Book) -> Result<T, String>,
+    body: impl FnOnce(&mut Book, &mut Access) -> Result<T, String>,
 ) -> Result<T, String> {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut access = access();
     let mut book = open_locked(dir)?;
     let before = book.clone();
-    let value = body(&mut book)?;
+    let value = body(&mut book, &mut access)?;
     if book != before {
         write(dir, &book)?;
     }
@@ -253,12 +295,18 @@ fn with_book<T>(
 
 /// The book, migrating an older install first.
 pub fn open(dir: &Path) -> Result<Book, String> {
-    with_book(dir, |book| Ok(book.clone()))
+    let _guard = access();
+    open_locked(dir)
 }
 
 /// The active connection and its stored sign-in, if any.
 pub fn active_login(dir: &Path) -> Result<Option<(Connection, Option<Login>)>, String> {
-    let book = open(dir)?;
+    let _guard = access();
+    active_locked(dir)
+}
+
+fn active_locked(dir: &Path) -> Result<Option<(Connection, Option<Login>)>, String> {
+    let book = open_locked(dir)?;
     let Some(active) = book.active().cloned() else {
         return Ok(None);
     };
@@ -266,10 +314,67 @@ pub fn active_login(dir: &Path) -> Result<Option<(Connection, Option<Login>)>, S
     Ok(Some((active, login)))
 }
 
+pub fn dial_login(dir: &Path) -> Result<(String, Login, LoginLock), String> {
+    let mut access = access();
+    let Some((entry, Some(mut login))) = active_locked(dir)? else {
+        return Err("invalid_credentials|Sign in first".into());
+    };
+    login.relay = entry.route;
+    let lock = if login.is_oauth() {
+        access.login(&entry.id)
+    } else {
+        LoginLock::default()
+    };
+    Ok((entry.id, login, lock))
+}
+
+pub fn saved_login(dir: &Path, id: &str, owner: &LoginLock) -> Result<Login, String> {
+    access().saved(dir, id, owner)
+}
+
+pub fn owns_login(id: &str, owner: &LoginLock) -> bool {
+    access().owns(id, owner)
+}
+
+pub fn store_refreshed(
+    dir: &Path,
+    id: &str,
+    owner: &LoginLock,
+    expected: &Login,
+    next: &Login,
+) -> Result<(), String> {
+    let guard = access();
+    let saved = guard.saved(dir, id, owner)?;
+    if saved.access_token != expected.access_token || saved.refresh_token != expected.refresh_token
+    {
+        return Err(CANCELLED.into());
+    }
+    secrets::save(dir, Slot::Connection(id), next)
+}
+
+pub fn begin_cloud(id: String) {
+    access().cloud = Some(id);
+}
+
+pub fn cancel_cloud(id: &str) {
+    let mut guard = access();
+    if guard.cloud.as_deref() == Some(id) {
+        guard.cloud = None;
+    }
+}
+
 /// Save a fresh sign-in. It updates the matching saved connection or adds a
 /// new one, makes it active, and returns its id.
 pub fn remember(dir: &Path, login: &Login) -> Result<String, String> {
-    with_book(dir, |book| {
+    commit_login(dir, login, None)
+}
+
+pub fn commit_login(dir: &Path, login: &Login, cloud: Option<&str>) -> Result<String, String> {
+    with_book(dir, |book, access| {
+        if cloud.is_some() && access.cloud.as_deref() != cloud {
+            return Err(CANCELLED.into());
+        }
+        access.cloud = None;
         let id = match book.find_matching(login) {
             Some(id) => id,
             None => {
@@ -290,6 +395,7 @@ pub fn remember(dir: &Path, login: &Login) -> Result<String, String> {
                 id
             }
         };
+        access.logins.remove(&id);
         secrets::save(dir, Slot::Connection(&id), login)?;
         let entry = book
             .get_mut(&id)
@@ -305,8 +411,10 @@ pub fn remember(dir: &Path, login: &Login) -> Result<String, String> {
 /// Sign out of the active connection: its secret is removed, the connection
 /// stays in the list so the next sign-in starts with its address.
 pub fn forget_active(dir: &Path) -> Result<(), String> {
-    with_book(dir, |book| {
+    with_book(dir, |book, access| {
+        access.cloud = None;
         if let Some(id) = book.active.clone() {
+            access.logins.remove(&id);
             secrets::clear(dir, Slot::Connection(&id))?;
             if let Some(entry) = book.get_mut(&id) {
                 entry.signed_out = true;
@@ -318,17 +426,19 @@ pub fn forget_active(dir: &Path) -> Result<(), String> {
 
 /// Forget one connection's secret and keep the entry, active or not.
 pub fn disconnect(dir: &Path, id: &str) -> Result<(), String> {
-    with_book(dir, |book| {
+    with_book(dir, |book, access| {
         let entry = book
             .get_mut(id)
             .ok_or_else(|| "invalid_connection|Unknown connection".to_string())?;
         entry.signed_out = true;
+        access.logins.remove(id);
         secrets::clear(dir, Slot::Connection(id))
     })
 }
 
 pub fn activate(dir: &Path, id: &str) -> Result<(), String> {
-    with_book(dir, |book| {
+    with_book(dir, |book, access| {
+        access.cloud = None;
         let entry = book
             .get_mut(id)
             .ok_or_else(|| "invalid_connection|Unknown connection".to_string())?;
@@ -344,7 +454,8 @@ pub fn set_route(dir: &Path, route: &str) -> Result<(), String> {
     if route.len() > 200 || route.chars().any(|ch| ch.is_control() || ch == '/') {
         return Err("invalid_connection|Gateway id is not valid".into());
     }
-    with_book(dir, |book| {
+    with_book(dir, |book, access| {
+        access.cloud = None;
         let id = book
             .active
             .clone()
@@ -363,7 +474,7 @@ pub fn update(dir: &Path, id: &str, name: &str, color: &str) -> Result<(), Strin
     if !PALETTE.contains(&color) {
         return Err("invalid_connection|Unknown color".into());
     }
-    with_book(dir, |book| {
+    with_book(dir, |book, _| {
         let name = book.unique_name(&name, Some(id));
         let entry = book
             .get_mut(id)
@@ -377,10 +488,11 @@ pub fn update(dir: &Path, id: &str, name: &str, color: &str) -> Result<(), Strin
 /// Remove a connection and its secret. Removing the active one leaves no
 /// connection active.
 pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
-    with_book(dir, |book| {
+    with_book(dir, |book, access| {
         if !book.connections.iter().any(|item| item.id == id) {
             return Err("invalid_connection|Unknown connection".into());
         }
+        access.logins.remove(id);
         secrets::clear(dir, Slot::Connection(id))?;
         book.connections.retain(|item| item.id != id);
         if book.active.as_deref() == Some(id) {
@@ -393,6 +505,10 @@ pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn login_lock(id: &str) -> LoginLock {
+        access().login(id)
+    }
 
     /// Serializes tests that switch the secret backend through the environment.
     pub(crate) static ENV: Mutex<()> = Mutex::new(());
@@ -436,6 +552,92 @@ pub(crate) mod tests {
             expires_at: 1_900_000_000,
             ..Login::default()
         }
+    }
+
+    #[test]
+    fn only_the_pending_cloud_login_can_commit() {
+        let sandbox = sandbox("pending-cloud");
+        let dir = &sandbox.dir;
+        let late = cloud("https://cloud.example", "first");
+        let password = password("https://b.example", "b", "fixture");
+        let b = remember(dir, &password).unwrap();
+        let refused = || {
+            assert_eq!(
+                commit_login(dir, &late, Some("old")).unwrap_err(),
+                CANCELLED
+            );
+            assert_eq!(open(dir).unwrap().active.as_deref(), Some(b.as_str()));
+        };
+        begin_cloud("old".into());
+        cancel_cloud("old");
+        refused();
+        begin_cloud("old".into());
+        forget_active(dir).unwrap();
+        refused();
+        assert!(active_login(dir).unwrap().unwrap().1.is_none());
+        begin_cloud("old".into());
+        remember(dir, &password).unwrap();
+        refused();
+        begin_cloud("old".into());
+        activate(dir, &b).unwrap();
+        refused();
+        begin_cloud("old".into());
+        set_route(dir, "office").unwrap();
+        refused();
+        begin_cloud("old".into());
+        begin_cloud("new".into());
+        cancel_cloud("old");
+        refused();
+        commit_login(dir, &late, Some("new")).unwrap();
+        assert_eq!(
+            commit_login(dir, &late, Some("new")).unwrap_err(),
+            CANCELLED
+        );
+    }
+
+    #[test]
+    fn refresh_requires_the_original_sign_in_and_token_pair() {
+        let sandbox = sandbox("refresh-ownership");
+        let dir = &sandbox.dir;
+        let original = cloud("https://a.example", "original");
+        let rotated = cloud(&original.server_url, "rotated");
+        let id = remember(dir, &original).unwrap();
+        let (_, saved, owner) = dial_login(dir).unwrap();
+        let store =
+            |expected: &Login, next: &Login| store_refreshed(dir, &id, &owner, expected, next);
+        let expired = Login {
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_at: 0,
+            ..original.clone()
+        };
+        let mut mismatch = saved.clone();
+        mismatch.access_token.clone_from(&rotated.access_token);
+        assert_eq!(store(&mismatch, &expired).unwrap_err(), CANCELLED);
+        mismatch = saved.clone();
+        mismatch.refresh_token.clone_from(&rotated.refresh_token);
+        assert_eq!(store(&mismatch, &expired).unwrap_err(), CANCELLED);
+        store(&saved, &rotated).unwrap();
+        assert_eq!(store(&saved, &expired).unwrap_err(), CANCELLED);
+        assert!(dial_login(dir).unwrap().1.access_token == rotated.access_token);
+
+        // Even a reissued token pair belongs to a different sign-in.
+        assert_eq!(remember(dir, &original).unwrap(), id);
+        for next in [&rotated, &expired] {
+            assert_eq!(store(&saved, next).unwrap_err(), CANCELLED);
+            let login = active_login(dir).unwrap().unwrap().1.unwrap();
+            assert!(login.access_token == original.access_token);
+            assert!(login.refresh_token == original.refresh_token);
+        }
+        let (_, _, current) = dial_login(dir).unwrap();
+        disconnect(dir, &id).unwrap();
+        assert!(store_refreshed(dir, &id, &current, &saved, &rotated).is_err());
+        assert!(secrets::load(dir, Slot::Connection(&id)).unwrap().is_none());
+        remember(dir, &original).unwrap();
+        let (_, _, current) = dial_login(dir).unwrap();
+        remove(dir, &id).unwrap();
+        assert!(store_refreshed(dir, &id, &current, &saved, &rotated).is_err());
+        assert!(secrets::load(dir, Slot::Connection(&id)).unwrap().is_none());
     }
 
     #[test]

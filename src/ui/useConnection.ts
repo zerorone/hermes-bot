@@ -78,6 +78,7 @@ function normalizeThrown(error: unknown): unknown {
 
 interface Attempt {
   lost: boolean;
+  cancelCloud?: () => Promise<void>;
   stopped: () => boolean;
   finish: () => void;
 }
@@ -339,9 +340,15 @@ export function useConnection(deps: ConnectionDeps) {
         const { invoke } = await import("@tauri-apps/api/core");
         await clearing.current;
         if (attempt.stopped()) return "cancelled";
+        const loginId = crypto.randomUUID();
+        attempt.cancelCloud = () => invoke<void>("cancel_cloud_login", { loginId });
+        await invoke("begin_cloud_login", { loginId });
+        if (attempt.stopped()) return "cancelled";
         const saved = await invoke<{ server_url: string; connection_id: string }>("cloud_sign_in", {
           serverUrl,
+          loginId,
         });
+        delete attempt.cancelCloud;
         if (!(await applySavedScope(attempt, true))) return "cancelled";
         credentialsRef.current = null;
         setAuthMode("oauth");
@@ -361,8 +368,12 @@ export function useConnection(deps: ConnectionDeps) {
         }
         return failure;
       } finally {
+        await attempt
+          .cancelCloud?.()
+          .catch((error) => logRequestFailure("cancel_cloud_login", error));
+        const retry = recover && !attempt.stopped();
         attempt.finish();
-        if (recover) void reconnectRef.current();
+        if (retry) void reconnectRef.current();
       }
     },
     [begin, connect],
@@ -439,6 +450,11 @@ export function useConnection(deps: ConnectionDeps) {
     })();
     return () => {
       cancelled = true;
+      const attempt = owner.current;
+      if (attempt?.cancelCloud) {
+        attempt.finish();
+        void attempt.cancelCloud().catch((error) => logRequestFailure("cancel_cloud_login", error));
+      }
     };
     // Boot once. connectWith identity changes must not loop the effect.
   }, []);
@@ -477,11 +493,12 @@ export function useConnection(deps: ConnectionDeps) {
   const leaveGateway = useCallback(() => {
     depsRef.current.beforeLeave();
     stoppedRef.current = true;
+    const cancelCloud = owner.current?.cancelCloud;
     owner.current = null;
     saveLeftMarks(activeConnection(), liveMarks.current);
     if (!isTauri()) carryPreviewSignIn(credentialsRef.current);
     clientRef.current?.close();
-    return disconnect(true);
+    return Promise.all([cancelCloud?.(), disconnect(true)]);
   }, [disconnect, owner]);
 
   const switchGateway = useCallback(

@@ -8,13 +8,14 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::connections::{self, LoginLock};
 use crate::debug_log::DebugLog;
 use crate::headers::{
     auth_headers, native_headers, redact, relay_websocket_request, websocket_request,
     GATEWAY_PROTOCOL,
 };
 use crate::native_oauth;
-use crate::secrets::{self, Login, Slot};
+use crate::secrets::Login;
 
 const SOCKET_PATH: &str = "/api/webapp/socket-ticket?socket=gateway";
 const FALLBACK_PATH: &str = "/api/auth/ws-ticket";
@@ -41,6 +42,7 @@ struct Session {
     connection: String,
     login: Login,
     client: reqwest::Client,
+    reauth: LoginLock,
 }
 
 impl Session {
@@ -49,7 +51,12 @@ impl Session {
             && self.login.refresh_token == saved.refresh_token
     }
 
-    fn new(generation: u64, connection: String, login: Login) -> Result<Self, String> {
+    fn new(
+        generation: u64,
+        connection: String,
+        login: Login,
+        reauth: LoginLock,
+    ) -> Result<Self, String> {
         // 每次登录独占 cookie jar，旧请求的 Set-Cookie 不能覆盖新身份。
         let client = reqwest::Client::builder()
             .cookie_store(!login.is_oauth())
@@ -59,6 +66,7 @@ impl Session {
         Ok(Self {
             generation,
             connection,
+            reauth,
             login,
             client,
         })
@@ -187,7 +195,6 @@ impl State {
 #[derive(Clone)]
 pub struct Gateway {
     state: Arc<Mutex<State>>,
-    reauth: Arc<Mutex<()>>,
     secrets_dir: PathBuf,
     debug: Arc<DebugLog>,
 }
@@ -198,7 +205,6 @@ impl Gateway {
     pub fn new(debug: Arc<DebugLog>, secrets_dir: PathBuf) -> Self {
         Self {
             state: Arc::default(),
-            reauth: Arc::default(),
             secrets_dir,
             debug,
         }
@@ -290,14 +296,11 @@ impl Gateway {
 
     async fn dial_session(&self, generation: u64) -> Result<Session, String> {
         let dir = self.secrets_dir.clone();
-        let (connection, mut login) =
-            tokio::task::spawn_blocking(move || crate::connections::active_login(&dir))
+        let (id, login, reauth) =
+            tokio::task::spawn_blocking(move || connections::dial_login(&dir))
                 .await
-                .map_err(|_| "locked|Could not read saved sign-in".to_string())??
-                .and_then(|(connection, login)| login.map(|login| (connection, login)))
-                .ok_or_else(|| "invalid_credentials|Sign in first".to_string())?;
-        login.relay = connection.route;
-        Session::new(generation, connection.id, login)
+                .map_err(|_| "locked|Could not read saved sign-in".to_string())??;
+        Session::new(generation, id, login, reauth)
     }
 
     async fn pump(
@@ -699,6 +702,11 @@ impl Gateway {
             .session
             .as_ref()
             .ok_or_else(|| "unauthorized|Sign in first".to_string())?;
+        if session.login.is_oauth()
+            && !connections::owns_login(&session.connection, &session.reauth)
+        {
+            return Err(CANCELLED.into());
+        }
         if state.link.is_none() && !session.login.relay.is_empty() {
             // 同一宿主改用另一个 OAuth 账号时，保存的连接 id 可能不变。
             let same_host = crate::connections::active_login(&self.secrets_dir)?.is_some_and(
@@ -721,8 +729,9 @@ impl Gateway {
             return Ok(session.login.clone());
         }
         // 换链不换凭据，拨号和 HTTP 401 在同一把锁内消费刷新令牌。
-        let _guard = self.reauth.lock().await;
-        let mut saved = self.saved_login(session)?;
+        let _guard = session.reauth.lock().await;
+        let mut saved =
+            connections::saved_login(&self.secrets_dir, &session.connection, &session.reauth)?;
         if session.matches(&saved) {
             return self.refresh_stored(session).await;
         }
@@ -731,11 +740,6 @@ impl Gateway {
         }
         saved.relay.clone_from(&session.login.relay);
         Ok(saved)
-    }
-
-    fn saved_login(&self, session: &Session) -> Result<Login, String> {
-        secrets::load(&self.secrets_dir, Slot::Connection(&session.connection))?
-            .ok_or_else(|| CANCELLED.to_string())
     }
 
     async fn current_login(&self, session: &Session) -> Result<Login, String> {
@@ -748,8 +752,11 @@ impl Gateway {
 
     async fn reauthenticate(&self, rejected: &Session) -> Result<Login, String> {
         // 旧请求只能用本代的刷新结果重试，不能带上同一槽位的另一次登录。
-        let _guard = self.reauth.lock().await;
+        let _guard = rejected.reauth.lock().await;
         let current = self.current_login(rejected).await?;
+        if !current.has_session() {
+            return Err("unauthorized|Sign in first".into());
+        }
         if !rejected.matches(&current) {
             return Ok(current);
         }
@@ -763,12 +770,14 @@ impl Gateway {
 
     async fn store_refreshed(&self, session: &Session, next: &Login) -> Result<(), String> {
         // 切换后仍归原槽位。注销或重新登录已经改变该槽位时，不能复活旧凭据。
+        connections::store_refreshed(
+            &self.secrets_dir,
+            &session.connection,
+            &session.reauth,
+            &session.login,
+            next,
+        )?;
         let mut state = self.state.lock().await;
-        let slot = Slot::Connection(&session.connection);
-        if !session.matches(&self.saved_login(session)?) {
-            return Err(CANCELLED.into());
-        }
-        secrets::save(&self.secrets_dir, slot, next)?;
         if let Some(current) = state
             .session
             .as_mut()
@@ -792,7 +801,7 @@ impl Gateway {
                 cleared.access_token.clear();
                 cleared.refresh_token.clear();
                 cleared.expires_at = 0;
-                let _ = self.store_refreshed(session, &cleared).await;
+                self.store_refreshed(session, &cleared).await?;
                 Err(error)
             }
             Err(error) => Err(error),
@@ -1409,6 +1418,7 @@ fn map_status(status: u16, stage: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::{self, Slot};
     use futures_util::StreamExt;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -1448,6 +1458,17 @@ mod tests {
     }
 
     async fn connect_peer(gateway: &Gateway, id: Option<&str>, listener: &TcpListener) -> Attempt {
+        let (dial, events) = start_dial(gateway, id);
+        accept_ticket(dial, events, listener).await
+    }
+
+    fn start_dial(
+        gateway: &Gateway,
+        id: Option<&str>,
+    ) -> (
+        JoinHandle<Result<(), String>>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
         let gateway = gateway.clone();
         let id = id.map(str::to_owned);
         let (tx, events) = mpsc::unbounded_channel();
@@ -1463,6 +1484,14 @@ mod tests {
                 })
                 .await
         });
+        (dial, events)
+    }
+
+    async fn accept_ticket(
+        dial: JoinHandle<Result<(), String>>,
+        events: mpsc::UnboundedReceiver<String>,
+        listener: &TcpListener,
+    ) -> Attempt {
         let (mut ticket, _) = listener.accept().await.unwrap();
         let headers = read_headers(&mut ticket).await;
         assert!(headers.starts_with("POST /api/auth/ws-ticket "));
@@ -1680,6 +1709,123 @@ mod tests {
         assert_eq!(relay_socket_failure(500), None);
     }
 
+    fn oauth_login(listener: &TcpListener, label: &str) -> Login {
+        native_oauth::OAuthSession {
+            access_token: format!("{label}-access"),
+            refresh_token: format!("{label}-refresh"),
+            expires_at: native_oauth::unix_now() + 3600,
+            provider: "fixture".into(),
+        }
+        .into_login(format!("http://{}", listener.local_addr().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn late_cloud_commit_must_not_redirect_the_next_dial() {
+        let sandbox = crate::connections::tests::sandbox("late-cloud-login");
+        let gateway = Gateway::new(Arc::new(DebugLog::open(&sandbox.dir)), sandbox.dir.clone());
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            let (mut original, _) = upgrade(attempt(&gateway, Some("original")).await).await;
+            connections::begin_cloud("first".into());
+            let pending = oauth_login(&a, "a");
+            gateway.logout().await.unwrap();
+            assert_eq!(original.get_mut().read(&mut [0]).await.unwrap(), 0);
+            let current = oauth_login(&b, "b");
+            connections::begin_cloud("second".into());
+            let id = connections::commit_login(&sandbox.dir, &current, Some("second")).unwrap();
+            let (mut peer, _) = upgrade(connect_peer(&gateway, Some("b"), &b).await).await;
+            gateway.disconnect(Some("b")).await;
+            assert_eq!(peer.get_mut().read(&mut [0]).await.unwrap(), 0);
+
+            let late = connections::commit_login(&sandbox.dir, &pending, Some("first"));
+            let (active, saved) = crate::connections::active_login(&sandbox.dir).unwrap().unwrap();
+            let redial_b = tokio::select! {
+                accepted = a.accept() => {
+                    let (mut ticket, _) = accepted.unwrap();
+                    assert!(read_headers(&mut ticket).await.starts_with("POST /api/auth/ws-ticket "));
+                    false
+                }
+                next = connect_peer(&gateway, Some("next"), &b) => {
+                    let (_peer, _) = upgrade(next).await;
+                    true
+                }
+            };
+            gateway.disconnect(Some("next")).await;
+            assert!(late.unwrap_err().starts_with("cancelled|"));
+            assert_eq!(
+                (active.id == id, saved.unwrap().server_url == current.server_url, redial_b),
+                (true, true, true),
+                "expected B in the active book, saved login and redial ticket target"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_http_refresh_does_not_block_another_login() {
+        independent_login(false, false).await;
+        independent_login(true, false).await;
+        independent_login(true, true).await;
+    }
+
+    async fn independent_login(same_slot: bool, rejected: bool) {
+        let sandbox = crate::connections::tests::sandbox("independent-refresh");
+        let dir = &sandbox.dir;
+        let gateway = Gateway::new(Arc::new(DebugLog::open(dir)), dir.clone());
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = if same_slot { &a } else { &b };
+        timeout(Duration::from_secs(12), async {
+            let old = crate::connections::remember(dir, &oauth_login(&a, "old")).unwrap();
+            let (_a, _) = upgrade(connect_peer(&gateway, Some("a"), &a).await).await;
+            let first = gateway.signed_in().await.unwrap();
+            let (mut pending, http) = start_refresh(&gateway, &a).await;
+            gateway.disconnect(Some("a")).await;
+
+            let mut current = oauth_login(target, "new");
+            current.expires_at = native_oauth::unix_now() - 1;
+            let active = crate::connections::remember(dir, &current).unwrap();
+            assert_eq!(active == old, same_slot);
+            let (mut dial, events) = start_dial(&gateway, Some("b"));
+            let (mut refresh, _) = tokio::select! {
+                result = &mut dial => panic!("B dial ended before its refresh: {:?}", result.unwrap()),
+                peer = target.accept() => peer.unwrap(),
+            };
+            assert!(read_headers(&mut refresh).await.starts_with("POST /auth/native/refresh "));
+            let body = |name| {
+                serde_json::json!({
+                    "access_token": name,
+                    "refresh_token": format!("{name}-next"),
+                    "expires_at": native_oauth::unix_now() + 3600
+                }).to_string()
+            };
+            respond(&mut refresh, "200 OK", &body("b-new")).await;
+            let (_b, _) = upgrade(accept_ticket(dial, events, target).await).await;
+            assert_eq!(gateway.signed_in().await.unwrap().connection, active);
+            if rejected {
+                respond(&mut pending, "401 Unauthorized", "{}").await;
+            } else {
+                respond(&mut pending, "200 OK", &body("a-new")).await;
+            }
+            assert!(http.await.unwrap().is_err());
+            if same_slot {
+                assert!(gateway.authenticate(&first).await.unwrap_err().starts_with("cancelled|"));
+            }
+            let expected_old = if same_slot { "b-new" } else { "a-new" };
+            for (slot, token) in [(&old, expected_old), (&active, "b-new")] {
+                let login = secrets::load(dir, Slot::Connection(slot)).unwrap().unwrap();
+                assert!(login.access_token == token);
+                assert!(login.refresh_token == format!("{token}-next"));
+            }
+            assert!(gateway.signed_in().await.unwrap().login.access_token == "b-new");
+            gateway.disconnect(Some("b")).await;
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn redial_shares_the_refresh_already_consumed_by_an_http_401() {
         let sandbox = crate::connections::tests::sandbox("gateway-redial-refresh");
@@ -1693,7 +1839,7 @@ mod tests {
             ..Login::default()
         };
         let slot = crate::connections::remember(&sandbox.dir, &login).unwrap();
-        let old = Session::new(0, slot.clone(), login).unwrap();
+        let old = gateway.dial_session(0).await.unwrap();
         gateway.state.lock().await.session = Some(old.clone());
         timeout(Duration::from_secs(5), async {
             let (mut refresh, http) = start_refresh(&gateway, &listener).await;
@@ -1771,7 +1917,13 @@ mod tests {
             ..Login::default()
         };
         let sign_in = |generation, id: &str, login: &Login| {
-            Session::new(generation, id.into(), login.clone()).unwrap()
+            Session::new(
+                generation,
+                id.into(),
+                login.clone(),
+                connections::tests::login_lock(id),
+            )
+            .unwrap()
         };
         secrets::save(&dir, Slot::Connection("c_a"), &old).unwrap();
         gateway.state.lock().await.session = Some(sign_in(1, "c_a", &old));
