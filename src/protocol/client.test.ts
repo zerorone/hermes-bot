@@ -356,6 +356,67 @@ describe("gateway client", () => {
     expect(removed).not.toHaveBeenCalled();
   });
 
+  const readyFrame = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "event",
+    params: { type: "gateway.ready" },
+  });
+  const frameSocket = () => ({
+    subscribe: vi.fn<FrameSocket["subscribe"]>(),
+    send: vi.fn<FrameSocket["send"]>(),
+    close: vi.fn(),
+  });
+
+  it("keeps a ready replacement usable past both handshake deadlines", async () => {
+    vi.useFakeTimers();
+    const client = new HermesClient();
+    const old = frameSocket();
+    const current = frameSocket();
+    try {
+      const first = client.attach(old);
+      const second = client.attach(current);
+      await expect(first).rejects.toThrow("socket replaced");
+      expect(old.close).toHaveBeenCalledOnce();
+      const [handlers] = current.subscribe.mock.calls[0]!;
+      current.send.mockImplementation((text) => {
+        handlers.onFrame(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(text).id, result: "ok" }));
+      });
+      handlers.onFrame(readyFrame);
+      await second;
+      vi.advanceTimersByTime(10_000);
+      expect(current.close).not.toHaveBeenCalled();
+      await expect(client.request("gateway.ping")).resolves.toBe("ok");
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes a timed-out handshake and ignores late ready and close events", async () => {
+    vi.useFakeTimers();
+    const client = new HermesClient();
+    const lost = vi.fn();
+    const events = vi.fn();
+    client.onClose(lost);
+    client.onEvent(events);
+    const socket = frameSocket();
+    try {
+      const attaching = client.attach(socket);
+      const [handlers] = socket.subscribe.mock.calls[0]!;
+      vi.advanceTimersByTime(10_000);
+      await expect(attaching).rejects.toThrow("timed out waiting for gateway.ready");
+      expect(socket.close).toHaveBeenCalledOnce();
+      handlers.onFrame(readyFrame);
+      handlers.onClose({ code: 1006 });
+      expect(events).not.toHaveBeenCalled();
+      expect(lost).not.toHaveBeenCalled();
+      expect(socket.send).not.toHaveBeenCalled();
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects an attachment lost during replay", async () => {
     const client = await connect();
     await client.request("session.resume", { profile: "default", session_id: "s-budget" });

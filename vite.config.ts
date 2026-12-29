@@ -25,6 +25,7 @@ export default defineConfig({
     },
   },
   test: {
+    bail: 1,
     environment: "node",
     testTimeout: 20000,
     hookTimeout: 20000,

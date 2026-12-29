@@ -13,6 +13,7 @@ import { declinedValue, saveLoginAnswer } from "../chat/native";
 import { HermesClient } from "../protocol/client";
 import { RpcError } from "../protocol/frames";
 import { useChat } from "./useChat";
+import type { HistorySnapshot } from "./useSessionHistory";
 
 // The page origin above and the mock port must match: the browser build talks to
 // the gateway same-origin, with the session cookie held by the page.
@@ -200,12 +201,7 @@ describe("useChat against the mock gateway", () => {
     expect(chat().items.map((item) => item.id)).toEqual(defaultItems);
   });
 
-  it.each([
-    ["session.list", "pesquisa"],
-    ["profiles.list", "default"],
-  ])("blocks sending after %s fails until retry succeeds", async (method, profile) => {
-    await signIn();
-    const start = mock.state.calls.length;
+  async function failLookup(method: string, action: () => Promise<void>) {
     const original = HermesClient.prototype.request;
     const request = vi.spyOn(HermesClient.prototype, "request").mockImplementation(async function (
       this: HermesClient,
@@ -216,12 +212,22 @@ describe("useChat against the mock gateway", () => {
       return original.call(this, name, ...args);
     });
     try {
-      if (method === "session.list") await run((chat) => chat.selectProfile(profile));
-      else await dropAndReconnect();
+      await action();
       expect(request.mock.calls.filter(([name]) => name === method)).toHaveLength(2);
     } finally {
       request.mockRestore();
     }
+  }
+
+  it.each([
+    ["session.list", "pesquisa"],
+    ["profiles.list", "default"],
+  ])("blocks sending after %s fails until retry succeeds", async (method, profile) => {
+    await signIn();
+    const start = mock.state.calls.length;
+    await failLookup(method, () =>
+      method === "session.list" ? run((chat) => chat.selectProfile(profile)) : dropAndReconnect(),
+    );
     expect(chat().status).toBe("open");
     expect(chat().profile).toBe(profile);
     expect(chat().sessionId).toBeNull();
@@ -272,6 +278,39 @@ describe("useChat against the mock gateway", () => {
       "the turn to stop",
     );
     expect(messages(chat(), "assistant")).not.toContain("Got it: STATUS slow job");
+  });
+
+  it.each(["stay", "switch", "stale"])("keeps stop-send with its owner on %s", async (when) => {
+    await signIn();
+    const original = HermesClient.prototype.request;
+    const request = vi.spyOn(HermesClient.prototype, "request").mockImplementation(async function (
+      this: HermesClient,
+      method,
+      ...args
+    ) {
+      const result = await original.call(this, method, ...args);
+      if (method === "session.interrupt" && when !== "stay" && chat().profile === "default") {
+        await chat().selectProfile("pesquisa");
+        chat().noteAction("new chat", new Error("keep this"));
+        if (when === "stale") throw new RpcError({ code: 4094, message: "stale_generation" });
+      }
+      return result;
+    });
+    try {
+      const sent = await run((chat) => chat.send("for A", [], "stop-send"));
+      expect(sent).toBe(when === "stay");
+      const calls = mock.state.calls;
+      expect(calls.filter((call) => call.method === "session.interrupt")).toHaveLength(1);
+      expect(calls.filter((call) => call.method === "prompt.submit")).toMatchObject(
+        when === "stay" ? [{ params: { session_id: "s-bot-default", text: "for A" } }] : [],
+      );
+      if (when !== "stay") {
+        expect(chat().sessionId).toBe("s-bot-pesquisa");
+        expect(chat().actionError).toContain("keep this");
+      }
+    } finally {
+      request.mockRestore();
+    }
   });
 
   it("shows an approval prompt and continues after the answer", async () => {
@@ -554,6 +593,20 @@ describe("useChat against the mock gateway", () => {
     ]);
   });
 
+  it("dispatches queued prompts in order and stops at the empty queue", async () => {
+    await signIn();
+    await run((chat) => chat.send("second", [], "queue"));
+    await run((chat) => chat.send("third", [], "queue"));
+    await run((chat) => chat.send("first"));
+    await waitFor(
+      (chat) => !chat.streaming && messages(chat, "assistant").includes("Got it: third"),
+      "the last queued reply",
+    );
+    const submitted = mock.state.calls.filter((call) => call.method === "prompt.submit");
+    expect(submitted.map((call) => call.params.text)).toEqual(["first", "second", "third"]);
+    expect(chat().queue).toEqual([]);
+  });
+
   it("keeps an empty queue edit until the user fixes or removes it", async () => {
     await signIn();
     await run((chat) => chat.send("draft", [], "queue"));
@@ -636,6 +689,13 @@ describe("useChat against the mock gateway", () => {
     expect(chat().queue.map((item) => item.text)).toEqual(["only for the quote"]);
 
     await run((chat) => chat.backToBotChat());
+    expect(rows.find((item) => item.id === chat().sessionId)).toMatchObject({
+      id: "s-bot-default",
+      botChat: true,
+      archived: false,
+    });
+    expect(chat().viewingStored).toBe(false);
+    expect(chat().storedTitle).toBe("");
     await run((chat) => chat.send("default only"));
     await waitFor(
       (chat) => messages(chat, "assistant").includes("Got it: default only") && !chat.streaming,
@@ -668,6 +728,43 @@ describe("useChat against the mock gateway", () => {
     expect(chat().historyPending).toBe(false);
     expect(chat().sessionId).toBe(row.id);
     expect(chat().storedTitle).toBe(row.title);
+  });
+
+  it("ignores a creation reply after selecting another profile", async () => {
+    await signIn();
+    await run((chat) =>
+      Promise.all([chat.startConversation("Trip draft"), chat.selectProfile("pesquisa")]),
+    );
+    expect(mock.state.sessions.default.some((row) => row.title === "Trip draft")).toBe(true);
+    expect(chat().sessionId).toBe("s-bot-pesquisa");
+    expect(chat().viewingStored).toBe(false);
+    expect(chat().storedTitle).toBe("");
+  });
+
+  // Keep the real session and snapshot, varying only the live id in the reply.
+  async function withLiveHandle(id: string | undefined, action: (chat: Chat) => Promise<void>) {
+    const original = HermesClient.prototype.request<HistorySnapshot>;
+    const request = vi
+      .spyOn(HermesClient.prototype, "request")
+      .mockImplementationOnce(async function (this: HermesClient, ...args) {
+        return { ...(await original.call(this, ...args)), session_id: id };
+      });
+    try {
+      await run(action);
+    } finally {
+      request.mockRestore();
+    }
+  }
+
+  it.each([undefined, "  "])("blocks a resumed record without a live handle (%j)", async (id) => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    await withLiveHandle(id, (chat) => chat.openStoredSession(row));
+    expect(chat().sessionId).toBeNull();
+    expect(chat().actionError).toContain("session.resume");
+    expect(await run((chat) => chat.send("blocked"))).toBe(false);
+    expect(mock.state.calls.some((call) => call.method === "prompt.submit")).toBe(false);
   });
 
   async function expectQuoteRecovery(reconnect: (id: string) => Promise<void>) {
@@ -728,6 +825,29 @@ describe("useChat against the mock gateway", () => {
     await dropAndReconnect();
     expect(chat().sessionId).toBe(row.id);
     expect(messages(chat(), "user")).toEqual(["Keep the quote."]);
+  });
+
+  it.each([undefined, "live-first"])("creates a record with live handle %j", async (live) => {
+    await signIn();
+    const start = mock.state.calls.length;
+    await withLiveHandle(live, (chat) => chat.startConversation("Trip draft"));
+    const rows = await run((chat) => chat.loadHistory(""));
+    const stored = rows.find((row) => row.title === "Trip draft")!.id;
+    expect(chat().storedTitle).toBe("Trip draft");
+    expect(chat().sessionId).toBe(live ?? stored);
+    // As above, the mock records the distinct handle but only accepts its own id.
+    expect(await run((chat) => chat.send("first"))).toBe(!live);
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe(stored);
+    expect(chat().storedTitle).toBe("Trip draft");
+    const calls = mock.state.calls.slice(start);
+    const resumes = calls.filter((call) => call.method === "session.resume");
+    expect(resumes.map((call) => call.params.session_id)).toEqual(
+      live ? [stored] : [stored, stored],
+    );
+    expect(calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+      { params: { session_id: live ?? stored, text: "first" } },
+    ]);
   });
 
   it("restores a new conversation without repeating an accepted prompt or its creation", async () => {
@@ -809,6 +929,26 @@ describe("useChat against the mock gateway", () => {
     const rows = await run((chat) => chat.loadHistory(""));
     await run((chat) => chat.openStoredSession(rows.find((row) => row.id === previous)!));
     expect(chat().queue).toEqual([]);
+  });
+
+  it("invalidates the old handle on same-account replacement but keeps the selection", async () => {
+    await signIn();
+    await run((chat) => chat.startConversation("Trip draft"));
+    const id = chat().sessionId;
+    await run((chat) => chat.send("saved", [], "queue"));
+    await failLookup("profiles.list", async () => {
+      expect(await signIn()).toBeNull();
+    });
+    expect(chat().status).toBe("open");
+    expect(chat().chatLookupFailed).toBe(true);
+    expect(chat().actionError).toContain("profiles.list");
+    expect(await run((chat) => chat.send("must not leave"))).toBe(false);
+    expect(chat().sessionId).toBeNull();
+    expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toHaveLength(0);
+    await run((chat) => chat.retryChat());
+    expect(chat().sessionId).toBe(id);
+    expect(chat().storedTitle).toBe("Trip draft");
+    expect(chat().queue.map((item) => item.text)).toEqual(["saved"]);
   });
 
   it("drops the selected conversation when switching accounts on the same gateway", async () => {

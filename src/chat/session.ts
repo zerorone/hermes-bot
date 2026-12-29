@@ -96,18 +96,6 @@ export function storedView(row: Pick<StoredSession, "botChat" | "title">): {
   return { viewingStored: !row.botChat, title: row.botChat ? "" : row.title };
 }
 
-/** The row that reopens a bot's own chat from the history sheet. */
-export function botChatRow(id: string): StoredSession {
-  return {
-    id,
-    title: "Bot Chat",
-    preview: "",
-    pinned: false,
-    archived: false,
-    botChat: true,
-  };
-}
-
 /**
  * Drop a stopped session from the task roster. `busy` says whether any other
  * session still has subagents or background work.

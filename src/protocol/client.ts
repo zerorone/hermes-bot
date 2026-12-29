@@ -54,9 +54,7 @@ export class HermesClient {
   private applyingReplay = false;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private processEpoch = "";
-  private readyWait: ((info: ReadyInfo) => void) | null = null;
-  private readyReject: ((error: Error) => void) | null = null;
-  private readyTimer: ReturnType<typeof setTimeout> | null = null;
+  private readyWait: ((result: ReadyInfo | Error) => void) | null = null;
 
   constructor(private readonly requestTimeoutMs = 30000) {}
 
@@ -134,14 +132,11 @@ export class HermesClient {
     if (this.socket !== socket) throw new Error("socket closed");
   }
 
-  close(): void {
+  close(error = new Error("socket closed")): void {
     this.generation += 1;
     this.clearHeartbeat();
     this.socket?.close();
     this.socket = null;
-    const error = new Error("socket closed");
-    this.readyReject?.(error);
-    this.clearReady();
     this.rejectPending(error);
   }
 
@@ -286,24 +281,22 @@ export class HermesClient {
     }
   }
 
-  private clearReady(): void {
+  private settleReady(result: ReadyInfo | Error): void {
+    this.readyWait?.(result);
     this.readyWait = null;
-    this.readyReject = null;
-    if (this.readyTimer) clearTimeout(this.readyTimer);
-    this.readyTimer = null;
   }
 
   private waitForReady(generation: number): Promise<ReadyInfo> {
-    this.readyReject?.(new Error("socket replaced"));
-    this.clearReady();
     return new Promise((resolve, reject) => {
-      this.readyWait = resolve;
-      this.readyReject = reject;
-      this.readyTimer = setTimeout(() => {
+      const timer = setTimeout(() => {
         if (generation !== this.generation) return;
-        this.clearReady();
-        reject(new Error("timed out waiting for gateway.ready"));
+        this.close(new Error("timed out waiting for gateway.ready"));
       }, 10000);
+      this.readyWait = (result) => {
+        clearTimeout(timer);
+        if (result instanceof Error) reject(result);
+        else resolve(result);
+      };
     });
   }
 
@@ -341,8 +334,7 @@ export class HermesClient {
         heartbeat: payload.heartbeat === true,
       };
       this.processEpoch = info.replayEpoch;
-      this.readyWait?.(info);
-      this.clearReady();
+      this.settleReady(info);
     }
 
     if (sessionId && typeof event.seq === "number") {
@@ -414,6 +406,7 @@ export class HermesClient {
   }
 
   private rejectPending(error: Error): void {
+    this.settleReady(error);
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(error);

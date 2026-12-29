@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { emptyBoard } from "../tasks/model";
 import { freshIndicator } from "./indicator";
 import {
-  botChatRow,
   createdSessionId,
   indicatorAfterSnapshot,
   interruptGeneration,
@@ -77,10 +76,6 @@ describe("stored sessions", () => {
       viewingStored: true,
       title: "Plano",
     });
-  });
-
-  it("builds the row that reopens the bot chat", () => {
-    expect(botChatRow("s1")).toMatchObject({ id: "s1", botChat: true, archived: false });
   });
 });
 

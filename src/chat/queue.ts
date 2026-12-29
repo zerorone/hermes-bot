@@ -11,14 +11,6 @@ export function enqueuePrompt(queue: QueuedPrompt[], text: string, id: string): 
   return [...queue, { id, text }];
 }
 
-/** Take the oldest prompt off the queue. */
-export function dequeuePrompt(queue: QueuedPrompt[]): {
-  next: QueuedPrompt | undefined;
-  rest: QueuedPrompt[];
-} {
-  return { next: queue[0], rest: queue.slice(1) };
-}
-
 export function updateQueueText(queue: QueuedPrompt[], id: string, text: string): QueuedPrompt[] {
   return queue.map((item) => (item.id === id ? { ...item, text } : item));
 }

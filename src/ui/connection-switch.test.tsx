@@ -29,7 +29,7 @@ async function waitFor(check: () => boolean, label: string) {
 }
 
 /** The installed app, with two saved hosts and none signed in. */
-function fakeApp() {
+function fakeApp(gateway?: (cmd: string) => Promise<void>) {
   const calls: { cmd: string; args: unknown }[] = [];
   const book = {
     active: "a",
@@ -63,6 +63,9 @@ function fakeApp() {
     calls.push({ cmd, args });
     const active = book.connections.find((item) => item.id === book.active)!;
     switch (cmd) {
+      case "gateway_connect":
+      case "gateway_disconnect":
+        return gateway?.(cmd);
       case "credentials_status":
         return {
           server_url: active.server_url,
@@ -86,7 +89,9 @@ function fakeApp() {
         return null;
     }
   });
-  return { calls, book };
+  const gatewayCalls = () =>
+    calls.map(({ cmd }) => cmd).filter((cmd) => cmd.startsWith("gateway_"));
+  return { calls, book, gatewayCalls };
 }
 
 describe("switching saved connections", () => {
@@ -133,6 +138,67 @@ describe("switching saved connections", () => {
     expect(chat().returnConnection?.name).toBe("Casa");
     await act(async () => chat().backToConnection());
     expect(app.calls.some((call) => call.cmd === "connections_activate")).toBe(true);
+  });
+
+  it.each(["opens", "fails"])("cleans up a native handshake that %s after logout", async (end) => {
+    let finish!: () => void;
+    const app = fakeApp(async (cmd) => {
+      if (cmd !== "gateway_connect") return;
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      if (end === "fails") throw new Error("network");
+    });
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().phase === "onboarding", "the sign-in form");
+    let dial!: Promise<unknown>;
+    act(() => {
+      dial = chat().connectWith();
+    });
+    await waitFor(() => !!finish, "gateway_connect");
+    let logout!: Promise<void>;
+    await act(async () => {
+      logout = chat().logout();
+    });
+    expect(chat().status).toBe("closed");
+    expect(app.calls.map(({ cmd }) => cmd)).toContain("credentials_clear");
+    expect(app.gatewayCalls()).toEqual(["gateway_connect"]);
+    await act(async () => {
+      finish();
+      await Promise.all([dial, logout]);
+    });
+    expect(app.gatewayCalls()).toEqual(["gateway_connect", "gateway_disconnect"]);
+    expect(chat().phase).toBe("onboarding");
+    expect(chat().status).toBe("closed");
+  });
+
+  it("finishes the old disconnect before dialing another identity", async () => {
+    let finish!: () => void;
+    const app = fakeApp(async (cmd) => {
+      if (cmd === "gateway_connect") throw new Error("invalid_credentials|Sign in first");
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().phase === "onboarding", "the sign-in form");
+    let logout!: Promise<void>;
+    let login!: Promise<unknown>;
+    await act(async () => {
+      logout = chat().logout();
+    });
+    await waitFor(() => !!finish, "gateway_disconnect");
+    await act(async () => {
+      login = chat().connectWith({ serverUrl: "https://x.example", username: "bob", password: "" });
+    });
+    expect(app.calls.map(({ cmd }) => cmd)).toContain("credentials_save");
+    expect(app.gatewayCalls()).toEqual(["gateway_disconnect"]);
+    await act(async () => {
+      finish();
+      await Promise.all([logout, login]);
+    });
+    expect(app.gatewayCalls()).toEqual(["gateway_disconnect", "gateway_connect"]);
+    expect(chat().failure?.code).toBe("invalid_credentials");
   });
 
   it("switches by activating the other connection", async () => {

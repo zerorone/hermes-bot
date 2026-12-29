@@ -207,16 +207,17 @@ export function useChat() {
     document.documentElement.lang = locale;
   }, [locale]);
   const [actionError, setActionError] = useState("");
+  const invalidateSession = useCallback(() => {
+    releaseQueueRef.current = false;
+    sessionRef.current = null;
+    setSessionId(null);
+    return ++switchGen.current;
+  }, []);
   // The callbacks below are declared further down; the link calls them after this render.
   const link = useConnection({
     createClient: () => createClient(),
     afterAttach: (client) => afterAttach(client),
-    onLinkLost: () => {
-      releaseQueueRef.current = false;
-      switchGen.current++;
-      sessionRef.current = null;
-      setSessionId(null);
-    },
+    onLinkLost: invalidateSession,
     onDial: () => setIndicator(freshIndicator()),
     beforeLeave: () => declineOpenSecrets(),
     onLogout: () => clearGatewayState(),
@@ -818,10 +819,8 @@ export function useChat() {
     setViewingStored(false);
     setStoredTitle("");
     setChatLookupFailed(false);
-    sessionRef.current = null;
-    setSessionId(null);
-    return ++switchGen.current;
-  }, []);
+    return invalidateSession();
+  }, [invalidateSession]);
 
   const openProfileChat = useCallback(
     async (client: HermesClient, name: string) => {
@@ -1298,25 +1297,28 @@ export function useChat() {
       onSubmit = () => {},
     ): Promise<boolean> => {
       const client = clientRef.current;
-      if (surfaceRef.current === "bot" && !sessionRef.current) return false;
+      const generation = switchGen.current;
+      const inRoom = surfaceRef.current === "room";
+      const id = inRoom ? roomRef.current : sessionRef.current;
+      if (!client || !id) return false;
       const trimmed = text.trim();
+      if (!trimmed && drafts.length === 0) return false;
       const routed = mode === "send" ? classifySlash(trimmed) : { mode, text: trimmed };
       if (routed.mode === "queue") {
-        if (!routed.text || !sessionRef.current) return false;
+        if (inRoom || !routed.text) return false;
         pending.enqueue(routed.text);
         return true;
       }
       if (routed.mode === "stop-send") {
         await interruptRef.current();
+        if (switchGen.current !== generation) return false;
         return sendRef.current(routed.text, drafts, "send");
       }
-      if (!client || sendingRef.current) return false;
-      if (!trimmed && drafts.length === 0 && routed.mode === "send") return false;
+      if (sendingRef.current) return false;
       sendingRef.current = true;
       try {
-        if (surfaceRef.current === "bot" && routed.mode !== "send") {
-          const id = sessionRef.current;
-          if (!id || !routed.text) return false;
+        if (!inRoom && routed.mode !== "send") {
+          if (!routed.text) return false;
           const params = {
             session_id: id,
             profile: profileRef.current,
@@ -1351,9 +1353,7 @@ export function useChat() {
             return false;
           }
         }
-        if (surfaceRef.current === "room") {
-          const id = roomRef.current;
-          if (!id) return false;
+        if (inRoom) {
           const eventId = crypto.randomUUID();
           try {
             const staged = await stageRoom(
@@ -1400,9 +1400,6 @@ export function useChat() {
             return false;
           }
         }
-        const id = sessionRef.current;
-        if (!id) return false;
-        const generation = switchGen.current;
         try {
           const staged = await stageBot(
             (method, params) => client.request(method, params),
@@ -1490,49 +1487,35 @@ export function useChat() {
     });
   }, []);
 
-  const readGeneration = useCallback(
-    async (client: HermesClient, sessionId: string): Promise<number | null> => {
-      const snapshot = await client.request<SessionSnapshot>("session.resume", {
-        profile: profileRef.current,
-        session_id: sessionId,
-      });
-      const generation = interruptGeneration(snapshot);
-      if (generation) turnRef.current = { ...turnRef.current, generation };
-      return generation;
-    },
-    [],
-  );
-
   const interrupt = useCallback(async () => {
     const client = clientRef.current;
     const id = sessionRef.current;
-    if (!client || !id || surfaceRef.current !== "bot") return;
+    if (!client || !id) return;
+    const owner = switchGen.current;
+    const profile = profileRef.current;
     releaseTurn(id);
     let generation = turnRef.current.generation;
-    try {
-      if (!generation) generation = await readGeneration(client, id);
-      await client.request(
-        "session.interrupt",
-        interruptParams(id, profileRef.current, generation),
-      );
-      setActionError("");
-    } catch (error) {
-      if (!isStaleGeneration(error)) {
-        noteAction("session.interrupt", error);
-        return;
-      }
+    for (const retry of [false, true]) {
       try {
-        generation = await readGeneration(client, id);
-        await client.request(
-          "session.interrupt",
-          interruptParams(id, profileRef.current, generation),
-        );
-        setActionError("");
-      } catch (retryError) {
-        noteAction("session.interrupt", retryError);
+        if (!generation) {
+          const snapshot = await client.request<SessionSnapshot>("session.resume", {
+            profile,
+            session_id: id,
+          });
+          if (switchGen.current !== owner) return;
+          generation = interruptGeneration(snapshot);
+          if (generation) turnRef.current = { ...turnRef.current, generation };
+        }
+        await client.request("session.interrupt", interruptParams(id, profile, generation));
+        if (switchGen.current === owner) setActionError("");
+        return;
+      } catch (error) {
+        if (switchGen.current !== owner) return;
+        if (retry || !isStaleGeneration(error)) return noteAction("session.interrupt", error);
+        generation = null;
       }
     }
-  }, [noteAction, readGeneration, releaseTurn]);
+  }, [noteAction, releaseTurn]);
   interruptRef.current = interrupt;
 
   const retryLive = useCallback(async () => {
@@ -1628,7 +1611,6 @@ export function useChat() {
     settledRef.current.clear();
     fencesRef.current.clear();
     lastPromptRef.current = "";
-    releaseQueueRef.current = false;
     turnRef.current = idleTurn();
     pending.clear();
     setHistoryPending(false);
