@@ -289,6 +289,10 @@ describe("App against the mock gateway", () => {
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
     await click(get("panel-toggle"));
     await waitFor(() => find("history-list") !== null, "the conversation list");
+    await waitFor(
+      () => find("session-s-files")?.querySelector("button") != null,
+      "the notebook conversation row",
+    );
     await click(get("session-s-files").querySelector("button")!);
     await waitFor(() => find("history-back") !== null, "the stored conversation");
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Notebook files");
