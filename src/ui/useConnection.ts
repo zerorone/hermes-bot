@@ -92,12 +92,11 @@ async function readTauriStatus(): Promise<{
   has_password: boolean;
   auth?: string;
   has_session?: boolean;
-  connection_id?: string;
-  route?: string;
+  connection_id: string;
+  route: string;
   name?: string;
   color?: string;
-} | null> {
-  if (!isTauri()) return null;
+}> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke("credentials_status");
 }
@@ -144,10 +143,10 @@ export function useConnection(deps: ConnectionDeps) {
     const left = takeLeftMarks(activeConnection());
     if (left) pendingNews.current = { ...left };
   };
-  const applySavedScope = async (connection: string) => {
+  const applySavedScope = async () => {
     const status = await readTauriStatus();
     if (stoppedRef.current) return false;
-    applyScope(status?.connection_id ?? connection, status?.route ?? "");
+    applyScope(status.connection_id, status.route);
     return true;
   };
   /** Saved connections of the installed app (independent hosts). */
@@ -256,12 +255,12 @@ export function useConnection(deps: ConnectionDeps) {
       try {
         if (isTauri() && credentials) {
           const { invoke } = await import("@tauri-apps/api/core");
-          const connection = await invoke<string>("credentials_save", {
+          await invoke<string>("credentials_save", {
             serverUrl: credentials.serverUrl,
             username: credentials.username,
             password: credentials.password,
           });
-          if (!(await applySavedScope(connection))) return null;
+          if (!(await applySavedScope())) return null;
         }
         await dial();
         return null;
@@ -309,12 +308,13 @@ export function useConnection(deps: ConnectionDeps) {
         const saved = await invoke<{ server_url: string; connection_id: string }>("cloud_sign_in", {
           serverUrl,
         });
-        if (!(await applySavedScope(saved.connection_id))) return "cancelled";
+        if (!(await applySavedScope())) return "cancelled";
         credentialsRef.current = null;
         setAuthMode("oauth");
         setServerUrl(saved.server_url);
         setUsername("");
-        return (await connectWith(undefined, { nested: true })) ?? "connected";
+        const failure = await connectWith(undefined, { nested: true });
+        return stoppedRef.current ? "cancelled" : (failure ?? "connected");
       } catch (error) {
         if (stoppedRef.current) return "cancelled";
         const failure = connectFailure(normalizeThrown(error));
@@ -378,9 +378,9 @@ export function useConnection(deps: ConnectionDeps) {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const saved = await readTauriStatus();
+      const saved = isTauri() ? await readTauriStatus() : null;
       if (cancelled) return;
-      applyScope(saved?.connection_id ?? "", isTauri() ? (saved?.route ?? "") : previewGateway());
+      applyScope(saved?.connection_id ?? "", saved?.route ?? previewGateway());
       if (saved?.server_url) setServerUrl(saved.server_url);
       if (saved?.username) setUsername(saved.username);
       if (saved?.auth === "oauth") setAuthMode("oauth");

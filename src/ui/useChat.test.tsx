@@ -98,6 +98,11 @@ describe("useChat against the mock gateway", () => {
     return run((chat) => chat.connectWith({ serverUrl: ORIGIN, username, password }));
   }
 
+  async function oldQuote() {
+    const rows = await run((chat) => chat.loadHistory(""));
+    return rows.find((row) => row.title === "Old quote")!;
+  }
+
   async function control(action: "hold" | "drop" | "release") {
     await act(async () => {
       await fetch(`${ORIGIN}/mock/${action}`, { method: "POST" });
@@ -116,23 +121,28 @@ describe("useChat against the mock gateway", () => {
     );
   }
 
-  async function holdResumeReply(id: string) {
+  async function holdResumeReply(id: string, reopenBot?: string) {
     await holdReplay();
+    if (reopenBot) await run((chat) => chat.selectProfile(reopenBot));
     // The gateway replies synchronously. Withhold just the selected record's snapshot.
-    const held: { socket?: WS } = {};
+    let held: { socket: WS; deliver: () => void } | undefined;
+    const start = mock.state.calls.length;
     const original = WS.prototype.send;
     const send = vi.spyOn(WS.prototype, "send").mockImplementation(function (this: WS, ...args) {
-      const call = mock.state.calls.at(-1);
-      if (!held.socket && call?.method === "session.resume" && call.params.session_id === id) {
-        held.socket = this;
+      const call = mock.state.calls.slice(start).at(-1);
+      if (!held && call?.method === "session.resume" && call.params.session_id === id) {
+        held = { socket: this, deliver: () => original.apply(this, args) };
         return;
       }
       original.apply(this, args);
     });
     try {
       await control("release");
-      await waitFor((chat) => !!held.socket && chat.historyPending, "the pending resume reply");
-      return held.socket!;
+      await waitFor(
+        (chat) => !!held && (reopenBot ? chat.status === "open" : chat.historyPending),
+        "the pending resume reply",
+      );
+      return held!;
     } finally {
       send.mockRestore();
     }
@@ -188,7 +198,13 @@ describe("useChat against the mock gateway", () => {
     const defaultSession = chat().sessionId;
     const defaultItems = chat().items.map((item) => item.id);
 
-    await run((chat) => chat.selectProfile("pesquisa"));
+    let opening: Promise<void>;
+    act(() => {
+      opening = chat().selectProfile("pesquisa");
+    });
+    expect(chat().historyPending).toBe(true);
+    expect(chat().items).toEqual([]);
+    await act(async () => opening);
     await waitFor((chat) => !chat.historyPending, "pesquisa history");
     expect(chat().profile).toBe("pesquisa");
     expect(chat().sessionId).toBeTruthy();
@@ -258,12 +274,49 @@ describe("useChat against the mock gateway", () => {
     expect(chat().actionError).toBe("");
   });
 
-  it("refuses an empty message", async () => {
+  it("refuses empty drafts and sends only a /btw with a body", async () => {
     await signIn();
     await waitFor((chat) => !chat.historyPending, "history");
     const before = chat().items.length;
     expect(await run((chat) => chat.send("   "))).toBe(false);
+    expect(await run((chat) => chat.send(" /btw  "))).toBe(false);
+    expect(await run((chat) => chat.send("/btw when?"))).toBe(true);
     expect(chat().items.length).toBe(before);
+    expect(mock.state.calls.filter((call) => call.method.startsWith("prompt."))).toMatchObject([
+      { method: "prompt.btw", params: { session_id: chat().sessionId, text: "when?" } },
+    ]);
+  });
+
+  it("sends a file alone and rejects stale or concurrent submissions", async () => {
+    await signIn();
+    const file = {
+      id: "note",
+      kind: "file",
+      name: "note.txt",
+      size: 6,
+      mime: "text/plain",
+      progress: 100,
+      error: "",
+      uploadedPath: "/uploads/note.txt",
+    } as const;
+    const row = await oldQuote();
+    const [switched] = await run((chat) =>
+      Promise.all([chat.send("", [file]), chat.openStoredSession(row)]),
+    );
+    expect(switched).toBe(false);
+    expect(
+      await run((chat) => Promise.all([chat.send("", [file]), chat.send("too soon")])),
+    ).toEqual([true, false]);
+    expect(
+      mock.state.calls.filter((call) => ["file.attach", "prompt.submit"].includes(call.method)),
+    ).toMatchObject([
+      { method: "file.attach", params: { session_id: "s-bot-default" } },
+      { method: "file.attach", params: { session_id: row.id } },
+      {
+        method: "prompt.submit",
+        params: { session_id: row.id, text: "@file:/uploads/note.txt\nMEDIA:/uploads/note.txt" },
+      },
+    ]);
   });
 
   it("stops a running reply", async () => {
@@ -279,6 +332,42 @@ describe("useChat against the mock gateway", () => {
     );
     expect(messages(chat(), "assistant")).not.toContain("Got it: STATUS slow job");
   });
+
+  it.each(["recovered", "stale_generation", "denied"])(
+    "refreshes only a stale interrupt, once (%s)",
+    async (end) => {
+      const row = Object.assign(
+        mock.state.sessions.default.find((row) => row.title === "Bot Chat")!,
+        { generation: 1, running: true },
+      );
+      await signIn();
+      const original = HermesClient.prototype.request;
+      const request = vi
+        .spyOn(HermesClient.prototype, "request")
+        .mockImplementation(async function (this: HermesClient, method, ...args) {
+          if (method === "session.interrupt") {
+            if (end === "denied") throw new RpcError({ code: 4001, message: end });
+            if (row.generation === 1 || end === "stale_generation") row.generation++;
+          }
+          return original.call(this, method, ...args);
+        });
+      try {
+        await run((chat) => chat.interrupt());
+        const first = ["session.interrupt", 1];
+        expect(
+          request.mock.calls.map(([method, params]) => [method, params?.execution_generation]),
+        ).toEqual(
+          end === "denied"
+            ? [first]
+            : [first, ["session.resume", undefined], ["session.interrupt", 2]],
+        );
+        if (end === "recovered") expect(chat().actionError).toBe("");
+        else expect(chat().actionError).toContain(end);
+      } finally {
+        request.mockRestore();
+      }
+    },
+  );
 
   it.each(["stay", "switch", "stale"])("keeps stop-send with its owner on %s", async (when) => {
     await signIn();
@@ -454,12 +543,23 @@ describe("useChat against the mock gateway", () => {
   it("opens a room and returns to a bot", async () => {
     await signIn();
     await waitFor((chat) => chat.rooms.length > 0, "the room list");
+    const row = await oldQuote();
     const room = chat().rooms[0]!;
     await run((chat) => chat.selectRoom(room.room_id));
     await waitFor((chat) => !chat.historyPending, "the room log");
     expect(chat().surface).toBe("room");
     expect(chat().roomId).toBe(room.room_id);
     expect(chat().activeRoom?.name).toBe(room.name);
+    const start = mock.state.calls.length;
+    expect(await run((chat) => chat.send("not for a room", [], "queue"))).toBe(false);
+    await run((chat) => chat.openStoredSession(row));
+    expect(chat().queue).toEqual([]);
+    const calls = mock.state.calls.slice(start);
+    expect(
+      calls.filter((call) =>
+        ["session.resume", "prompt.submit", "groups.send"].includes(call.method),
+      ),
+    ).toEqual([]);
     expect(chat().sessionId).toBeNull();
 
     await run((chat) => chat.selectProfile("default"));
@@ -501,6 +601,40 @@ describe("useChat against the mock gateway", () => {
     expect(chat().sessionId).toBe(session);
   });
 
+  it("falls back to the first available profile, then default for an empty list", async () => {
+    await signIn();
+    Object.assign(mock.state, { profiles: chat().profiles.slice(1) });
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe("s-bot-pesquisa");
+    Object.assign(mock.state, { profiles: [] });
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe("s-bot-default");
+  });
+
+  it("blocks a stored conversation while its profile is missing", async () => {
+    await signIn();
+    await run((chat) => chat.startConversation("Private notes"));
+    const id = chat().sessionId;
+    const profiles = chat().profiles;
+    Object.assign(mock.state, { profiles: profiles.slice(1) });
+    const start = mock.state.calls.length;
+    await dropAndReconnect();
+    expect(chat().chatLookupFailed).toBe(true);
+    expect(chat().actionError).toContain("profile unavailable");
+    expect(chat().sessionId).toBeNull();
+    expect(await run((chat) => chat.send("private"))).toBe(false);
+    const calls = mock.state.calls.slice(start);
+    expect(
+      calls.filter((call) =>
+        ["session.resume", "session.create", "prompt.submit"].includes(call.method),
+      ),
+    ).toEqual([]);
+    Object.assign(mock.state, { profiles });
+    await dropAndReconnect();
+    expect(chat().sessionId).toBe(id);
+    expect(chat().actionError).toBe("");
+  });
+
   it("redials if the socket closes again while replay is pending", async () => {
     await signIn();
     await run((chat) => chat.startConversation("Travel"));
@@ -521,9 +655,25 @@ describe("useChat against the mock gateway", () => {
     expect(await run((chat) => chat.send("continue"))).toBe(true);
   });
 
+  it("ignores a late replay gap snapshot after opening another record", async () => {
+    await signIn();
+    const session_id = chat().sessionId!;
+    await fetch(`${ORIGIN}/mock/epoch`, { method: "POST", body: JSON.stringify({ session_id }) });
+    // Reopening the bot from the sidebar during replay makes the gap match its live handle.
+    const { deliver } = await holdResumeReply(session_id, "default");
+    const row = await oldQuote();
+    await run((chat) => chat.openStoredSession(row));
+    await run((chat) => {
+      deliver();
+      return chat.loadHistory(""); // A later reply on the same socket drains the held frame.
+    });
+    expect(chat().sessionId).toBe(row.id);
+    expect(messages(chat(), "user")).toEqual(["Keep the quote."]);
+  });
+
   it("redials when the socket closes before the post-replay resume reply", async () => {
     await expectQuoteRecovery(async (id) => {
-      const socket = await holdResumeReply(id);
+      const { socket } = await holdResumeReply(id);
       const start = mock.state.calls.length;
       socket.close(4000, "dropped");
       await waitFor(() => socket.readyState === WS.CLOSED, "the socket close during resume");
@@ -538,13 +688,14 @@ describe("useChat against the mock gateway", () => {
   it("stays offline until resume finishes and lets logout cancel it", async () => {
     await signIn();
     await run((chat) => chat.startConversation("Travel"));
-    const socket = await holdResumeReply(chat().sessionId!);
+    const { socket } = await holdResumeReply(chat().sessionId!);
     expect(chat().status).toBe("reconnecting");
     await run((chat) => chat.logout());
     await waitFor(() => socket.readyState === WS.CLOSED, "logout during resume");
     expect(chat().phase).toBe("onboarding");
     expect(chat().status).toBe("closed");
     expect(chat().sessionId).toBeNull();
+    expect(chat().historyPending).toBe(false);
     expect(chat().failure).toBeNull();
   });
 
@@ -623,8 +774,7 @@ describe("useChat against the mock gateway", () => {
 
   it("keeps a queued prompt if the session switches while preparing its submission", async () => {
     await signIn();
-    const rows = await run((chat) => chat.loadHistory(""));
-    const row = rows.find((row) => row.title === "Old quote")!;
+    const row = await oldQuote();
     await run((chat) => chat.openStoredSession(row));
     await run((chat) => chat.send("draft", [], "queue"));
     const original = staging.stageBot;
@@ -719,8 +869,7 @@ describe("useChat against the mock gateway", () => {
 
   it("finishes an outstanding resume when creating another conversation fails", async () => {
     await signIn();
-    const rows = await run((chat) => chat.loadHistory(""));
-    const row = rows.find((row) => row.title === "Old quote")!;
+    const row = await oldQuote();
     const [, creation] = await run((chat) =>
       Promise.allSettled([chat.openStoredSession(row), chat.startConversation("Bot Chat")]),
     );
@@ -758,8 +907,7 @@ describe("useChat against the mock gateway", () => {
 
   it.each([undefined, "  "])("blocks a resumed record without a live handle (%j)", async (id) => {
     await signIn();
-    const rows = await run((chat) => chat.loadHistory(""));
-    const row = rows.find((row) => row.title === "Old quote")!;
+    const row = await oldQuote();
     await withLiveHandle(id, (chat) => chat.openStoredSession(row));
     expect(chat().sessionId).toBeNull();
     expect(chat().actionError).toContain("session.resume");
@@ -769,8 +917,7 @@ describe("useChat against the mock gateway", () => {
 
   async function expectQuoteRecovery(reconnect: (id: string) => Promise<void>) {
     await signIn();
-    const rows = await run((chat) => chat.loadHistory(""));
-    const row = rows.find((row) => row.title === "Old quote")!;
+    const row = await oldQuote();
     await run((chat) => chat.openStoredSession(row));
     expect(chat().sessionId).toBe(row.id);
     const start = mock.state.calls.length;
@@ -796,8 +943,7 @@ describe("useChat against the mock gateway", () => {
 
   it("uses the live resume handle but reopens the stored id on the next socket", async () => {
     await signIn();
-    const rows = await run((chat) => chat.loadHistory(""));
-    const row = rows.find((row) => row.title === "Old quote")!;
+    const row = await oldQuote();
     // The mock normally returns identical ids. Only the first resume has a distinct handle.
     const request = vi.spyOn(HermesClient.prototype, "request").mockResolvedValueOnce({
       session_id: "live-first",
@@ -872,7 +1018,18 @@ describe("useChat against the mock gateway", () => {
     await signIn();
     const rows = await run((chat) => chat.loadHistory(""));
     const row = rows.find((row) => row.title === "Old quote")!;
-    await run((chat) => chat.openStoredSession(row));
+    await run((chat) =>
+      chat.openStoredSession(rows.find((item) => item.title === "Notebook files")!),
+    );
+    for (const same of [false, true]) {
+      let opening: Promise<void>;
+      act(() => {
+        opening = chat().openStoredSession(row);
+      });
+      expect(chat().historyPending).toBe(true);
+      expect(messages(chat(), "user")).toEqual(same ? ["Keep the quote."] : []);
+      await act(async () => opening);
+    }
     await run((chat) => chat.changeSession(row.id, { operation: "delete" }));
     const start = mock.state.calls.length;
     await dropAndReconnect();
@@ -895,6 +1052,7 @@ describe("useChat against the mock gateway", () => {
     act(() => {
       back = chat().backToBotChat();
     });
+    expect(chat().historyPending).toBe(false);
     expect(messages(chat(), "user")).toContain("Hi, what can you do?");
     expect(messages(chat(), "user")).not.toContain("Keep the quote.");
     await act(async () => back);

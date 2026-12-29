@@ -30,8 +30,25 @@ async function waitFor(check: () => boolean, label: string) {
   }
 }
 
+const cloudUrl = "https://cloud.example";
+const frame = (id: string, data: unknown) => emit(`gateway://frame/${id}`, JSON.stringify(data));
+const ready = { jsonrpc: "2.0", method: "event", params: { type: "gateway.ready" } };
+const replies: Record<string, unknown> = {
+  "client.capabilities": {},
+  "profiles.list": { profiles: [] },
+  "session.list": { sessions: [{ title: "Bot Chat", session_id: "b-stored" }] },
+  "session.resume": { session_id: "b-live", messages: [] },
+  "groups.capabilities": { methods: [] },
+};
+
+async function reply(args: unknown) {
+  const { socketId, frame: raw } = args as { socketId: string; frame: string };
+  const { id, method } = JSON.parse(raw) as RpcRequest;
+  await frame(socketId, { jsonrpc: "2.0", id, result: replies[method] });
+}
+
 /** The installed app, with two saved hosts and none signed in. */
-function fakeApp(gateway?: (cmd: string, args: unknown) => Promise<void>) {
+function fakeApp(onCommand?: (cmd: string, args: unknown) => Promise<void>) {
   const calls: { cmd: string; args: unknown }[] = [];
   const book = {
     active: "a",
@@ -61,28 +78,48 @@ function fakeApp(gateway?: (cmd: string, args: unknown) => Promise<void>) {
     ],
     palette: ["#2a3cc7", "#1aa6a6"],
   };
-  const invoke = (cmd: string, args: unknown) => {
+  const invoke = async (cmd: string, args: unknown) => {
     calls.push({ cmd, args });
     const active = book.connections.find((item) => item.id === book.active)!;
     switch (cmd) {
       case "gateway_connect":
       case "gateway_disconnect":
       case "gateway_send":
-        return gateway?.(cmd, args);
+        return onCommand?.(cmd, args);
+      case "cloud_sign_in": {
+        const { serverUrl } = args as { serverUrl: string };
+        await onCommand?.(cmd, args);
+        book.active = "cloud";
+        book.connections.push({
+          ...active,
+          id: book.active,
+          server_url: serverUrl,
+          username: "",
+          auth: "oauth",
+          signed_out: false,
+        });
+        return { server_url: serverUrl, connection_id: book.active };
+      }
       case "credentials_save": {
         const { serverUrl, username } = args as { serverUrl: string; username: string };
-        book.active = book.connections.find(
+        const saved = book.connections.find(
           (item) => item.server_url === serverUrl && item.username === username,
-        )!.id;
+        )!;
+        saved.signed_out = false;
+        book.active = saved.id;
         return book.active;
       }
+      case "credentials_clear":
+        active.signed_out = true;
+        return null;
       case "credentials_status":
+        if (active.auth === "oauth") await onCommand?.(cmd, args);
         return {
           server_url: active.server_url,
           username: active.username,
-          has_password: false,
-          auth: "password",
-          has_session: false,
+          has_password: !active.signed_out && active.auth === "password",
+          auth: active.auth,
+          has_session: !active.signed_out,
           connection_id: active.id,
           route: "",
           name: active.name,
@@ -102,7 +139,11 @@ function fakeApp(gateway?: (cmd: string, args: unknown) => Promise<void>) {
   mockIPC(invoke, { shouldMockEvents: true });
   const gatewayCalls = () =>
     calls.map(({ cmd }) => cmd).filter((cmd) => cmd.startsWith("gateway_"));
-  return { calls, book, gatewayCalls };
+  const signIn = (id: string) => {
+    const { server_url, username } = book.connections.find((item) => item.id === id)!;
+    return chat().connectWith({ serverUrl: server_url, username, password: crypto.randomUUID() });
+  };
+  return { calls, book, gatewayCalls, signIn };
 }
 
 describe("switching saved connections", () => {
@@ -151,7 +192,7 @@ describe("switching saved connections", () => {
     expect(app.calls.some((call) => call.cmd === "connections_activate")).toBe(true);
   });
 
-  it.each(["opens", "fails"])("cleans up a native handshake that %s after logout", async (end) => {
+  it.each(["opens", "fails", "cloud"])("cleans up a dial after logout (%s)", async (end) => {
     let finish!: () => void;
     const app = fakeApp(async (cmd) => {
       if (cmd !== "gateway_connect") return;
@@ -164,7 +205,7 @@ describe("switching saved connections", () => {
     await waitFor(() => chat().phase === "onboarding", "the sign-in form");
     let dial!: Promise<unknown>;
     act(() => {
-      dial = chat().connectWith();
+      dial = end === "cloud" ? chat().connectCloud(cloudUrl) : app.signIn("a");
     });
     await waitFor(() => !!finish, "gateway_connect");
     let logout!: Promise<void>;
@@ -176,7 +217,8 @@ describe("switching saved connections", () => {
     expect(app.gatewayCalls()).toEqual(["gateway_connect"]);
     await act(async () => {
       finish();
-      await Promise.all([dial, logout]);
+      const [result] = await Promise.all([dial, logout]);
+      if (end === "cloud") expect(result).toBe("cancelled");
     });
     expect(app.gatewayCalls()).toEqual(["gateway_connect", "gateway_disconnect"]);
     expect(chat().phase).toBe("onboarding");
@@ -200,7 +242,7 @@ describe("switching saved connections", () => {
     });
     await waitFor(() => !!finish, "gateway_disconnect");
     await act(async () => {
-      login = chat().connectWith({ serverUrl: "https://x.example", username: "bob", password: "" });
+      login = app.signIn("b");
     });
     expect(app.calls.map(({ cmd }) => cmd)).toContain("credentials_save");
     expect(app.gatewayCalls()).toEqual(["gateway_disconnect"]);
@@ -238,7 +280,7 @@ describe("switching saved connections", () => {
     await waitFor(() => chat().phase === "onboarding", "the sign-in form");
     let dial!: Promise<unknown>;
     act(() => {
-      dial = chat().connectWith();
+      dial = app.signIn("a");
     });
     await waitFor(() => !!cancel, "gateway_connect");
     await act(async () => {
@@ -258,20 +300,72 @@ describe("switching saved connections", () => {
     expect(chat().failure).toBeNull();
   });
 
+  it("keeps the queue on retry or cloud cancellation and drops it on cloud sign-in", async () => {
+    let cancel = true;
+    const app = fakeApp(async (cmd, args) => {
+      if (cmd === "cloud_sign_in" && cancel)
+        throw new Error("cancelled|Sign-in was cancelled in the browser.");
+      if (cmd === "gateway_connect") await frame((args as { socketId: string }).socketId, ready);
+      if (cmd === "gateway_send") await reply(args);
+    });
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().phase === "onboarding", "the sign-in form");
+    await act(async () => {
+      await app.signIn("a");
+      await chat().send("private", [], "queue");
+      await chat().connectWith();
+    });
+    expect(chat().queue.map((item) => item.text)).toEqual(["private"]);
+    const before = app.gatewayCalls();
+    await act(async () => {
+      await expect(chat().connectCloud(cloudUrl)).resolves.toBe("cancelled");
+    });
+    expect(app.gatewayCalls()).toEqual(before);
+    expect(chat().status).toBe("open");
+    expect(chat().queue.map((item) => item.text)).toEqual(["private"]);
+    cancel = false;
+    await act(async () => {
+      await expect(chat().connectCloud(cloudUrl)).resolves.toBe("connected");
+    });
+    const dial = app.gatewayCalls().slice(before.length);
+    expect(dial.filter((cmd) => cmd === "gateway_connect")).toHaveLength(1);
+    expect(chat()).toMatchObject({
+      phase: "chat",
+      status: "open",
+      serverUrl: cloudUrl,
+      authMode: "oauth",
+      username: "",
+      sessionId: "b-live",
+      failure: null,
+      queue: [],
+    });
+  });
+
+  it.each(["refused", "logout"])("does not report a cloud connection after %s", async (end) => {
+    const app = fakeApp(async (cmd) => {
+      if (cmd === "credentials_status" && end === "logout") await chat().logout();
+      if (cmd === "gateway_connect") throw new Error("invalid_credentials|Sign in first");
+    });
+    await act(async () => root.render(<Probe />));
+    await waitFor(() => chat().phase === "onboarding", "the sign-in form");
+    const refused = { code: "invalid_credentials", detail: "Sign in first" };
+    await act(async () => {
+      await expect(chat().connectCloud(cloudUrl)).resolves.toEqual(
+        end === "logout" ? "cancelled" : refused,
+      );
+    });
+    expect(app.gatewayCalls()).toEqual([
+      end === "logout" ? "gateway_disconnect" : "gateway_connect",
+    ]);
+    expect(chat().failure).toEqual(end === "logout" ? null : refused);
+    expect(chat().phase).toBe("onboarding");
+    expect(chat().status).toBe("closed");
+  });
+
   it("disconnects the first native login when ready times out before the next identity", async () => {
-    const frame = (id: string, data: unknown) =>
-      emit(`gateway://frame/${id}`, JSON.stringify(data));
     const closed = (id: string) => emit(`gateway://state/${id}`, "closed");
     let first = "";
     let second = "";
-    const ready = { jsonrpc: "2.0", method: "event", params: { type: "gateway.ready" } };
-    const replies: Record<string, unknown> = {
-      "client.capabilities": {},
-      "profiles.list": { profiles: [] },
-      "session.list": { sessions: [{ title: "Bot Chat", session_id: "b-stored" }] },
-      "session.resume": { session_id: "b-live", messages: [] },
-      "groups.capabilities": { methods: [] },
-    };
     const app = fakeApp(async (cmd, args) => {
       const { socketId } = args as { socketId: string };
       if (cmd === "gateway_connect") {
@@ -284,8 +378,7 @@ describe("switching saved connections", () => {
         }
       }
       if (cmd !== "gateway_send") return;
-      const { id, method } = JSON.parse((args as { frame: string }).frame) as RpcRequest;
-      await frame(socketId, { jsonrpc: "2.0", id, result: replies[method] });
+      await reply(args);
     });
     await act(async () => root.render(<Probe />));
     await waitFor(() => chat().phase === "onboarding", "the sign-in form");
@@ -293,7 +386,7 @@ describe("switching saved connections", () => {
     try {
       let dial!: Promise<unknown>;
       await act(async () => {
-        dial = chat().connectWith();
+        dial = app.signIn("a");
       });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(9_999);
@@ -320,7 +413,7 @@ describe("switching saved connections", () => {
     expect(chat().failure?.detail).toBe("timed out waiting for gateway.ready");
     expect(app.gatewayCalls()).toEqual(atTimeout);
     await act(async () => {
-      await chat().connectWith({ serverUrl: "https://x.example", username: "bob", password: "" });
+      await app.signIn("b");
     });
     expect(chat().status).toBe("open");
     expect(chat().sessionId).toBe("b-live");

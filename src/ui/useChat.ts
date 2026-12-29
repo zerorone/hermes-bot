@@ -264,7 +264,7 @@ export function useChat() {
     ) => Promise<boolean>
   >(async () => false);
   const interruptRef = useRef<() => Promise<void>>(async () => {});
-  const pending = useSessionQueue(sessionRef, sendingRef, (text, onSubmit) =>
+  const pending = useSessionQueue(sessionRef, (text, onSubmit) =>
     sendRef.current(text, [], "send", onSubmit),
   );
   promptsRef.current = prompts;
@@ -363,11 +363,12 @@ export function useChat() {
       const client = clientRef.current;
       const id = sessionRef.current;
       if (!client || !id || surfaceRef.current !== "bot") return;
+      const owner = switchGen.current;
       void client
         .request<SessionSnapshot>("session.resume", { profile: profileRef.current, session_id: id })
         .then((snapshot) => {
+          if (switchGen.current !== owner) return;
           const running = snapshotRunning(snapshot);
-          if (sessionRef.current !== id) return;
           const generation = snapshotGeneration(snapshot);
           if (generation) turnRef.current = { ...turnRef.current, generation };
           if (running) return;
@@ -383,10 +384,9 @@ export function useChat() {
     setLocaleState(next);
   }, []);
 
-  const applySnapshot = useCallback((snapshot: HistorySnapshot) => {
+  const applySnapshot = useCallback((id: string, snapshot: HistorySnapshot) => {
     setItems(snapshotItems(snapshot));
     const owner = profileRef.current;
-    const id = snapshot.session_id || sessionRef.current || "";
     releaseQueueRef.current = false;
     pending.select(owner, selectedRef.current?.id ?? snapshot.stored_session_id ?? id);
     const running = snapshotRunning(snapshot);
@@ -395,8 +395,8 @@ export function useChat() {
     setStreaming(turnRef.current.streaming);
     setWorking((current) => noteSessionRunning(current, id, owner, running, generation));
     setIndicator((state) => indicatorAfterSnapshot(state, turnRef.current.streaming, Date.now()));
-    if (id) fencesRef.current.set(id, notePolicySnapshot(fencesRef.current.get(id), snapshot));
-    if (id && snapshot.todo_state) {
+    fencesRef.current.set(id, notePolicySnapshot(fencesRef.current.get(id), snapshot));
+    if (snapshot.todo_state) {
       const todos = parseTodos(snapshot.todo_state);
       setBoard((current) => ({
         ...current,
@@ -404,6 +404,18 @@ export function useChat() {
       }));
     }
   }, []);
+
+  const installSession = useCallback(
+    (id: string, snapshot: HistorySnapshot) => {
+      sessionRef.current = id;
+      setSessionId(id);
+      applySnapshot(id, snapshot);
+      setHistoryPending(false);
+      setChatLookupFailed(false);
+      setActionError("");
+    },
+    [applySnapshot],
+  );
 
   const refreshRoomList = useCallback(async (client: HermesClient) => {
     const listed = await client.request<{ rooms?: RoomSummary[] }>("groups.list", {
@@ -859,22 +871,18 @@ export function useChat() {
         surfaceRef.current !== "bot"
       )
         return;
-      sessionRef.current = opened.sessionId;
-      setSessionId(opened.sessionId);
+      installSession(opened.sessionId, opened.snapshot);
       setPrompts((current) =>
         mergePrompts(current, settledRef.current.get(opened.sessionId) ?? []),
       );
-      applySnapshot(opened.snapshot);
-      setHistoryPending(false);
       transcriptOwner.current = name;
       setBotPreviews((current) => {
         const prev = current[name] ?? { text: "", sessionId: opened.sessionId, unread: false };
         if (prev.sessionId === opened.sessionId && !prev.unread) return current;
         return { ...current, [name]: { ...prev, sessionId: opened.sessionId, unread: false } };
       });
-      setActionError("");
     },
-    [applySnapshot, clearSession],
+    [clearSession, installSession],
   );
 
   const gatewayBase = useCallback(
@@ -886,18 +894,16 @@ export function useChat() {
     clientRef,
     profileRef,
     surfaceRef,
-    sessionRef,
     selectedRef,
     switchGen,
     gatewayBase,
     setItems,
-    setSessionId,
+    invalidateSession,
     setHistoryPending,
     setViewingStored,
     setStoredTitle,
     setChatLookupFailed,
-    setActionError,
-    applySnapshot,
+    installSession,
     noteAction,
     openProfileChat,
   });
@@ -1035,15 +1041,17 @@ export function useChat() {
         });
         setIndicator((state) => afterRequest(state, clearRequest(state.activity), Date.now()));
       },
-      replayGap: () => {
-        const active = clientRef.current;
-        if (!active) return;
-        void active
+      replayGap: (id) => {
+        if (client !== clientRef.current) return;
+        const owner = switchGen.current;
+        void client
           .request<SessionSnapshot>("session.resume", {
             profile: profileRef.current,
-            session_id: sessionRef.current,
+            session_id: id,
           })
-          .then((snapshot) => applySnapshot(snapshot))
+          .then((snapshot) => {
+            if (switchGen.current === owner) applySnapshot(id, snapshot);
+          })
           .catch((error) => logRequestFailure("session.resume", error));
       },
       gatewayEvent: (event) => {
@@ -1168,8 +1176,9 @@ export function useChat() {
   }, [phase, reconnect, refreshBotPreviews, refreshRoomPreviews, status, syncProfileList]);
 
   useEffect(() => {
-    if (selectedRef.current) return;
-    if (surface !== "bot" || transcriptOwner.current !== profile || !sessionId) return;
+    if (surface !== "bot" || selectedRef.current || historyPending || !sessionId) return;
+    historyCache.current.set(`bot:${profile}`, items);
+    if (transcriptOwner.current !== profile) return;
     const text = lastAssistantPreview(items);
     if (!text) return;
     setBotPreviews((current) => {
@@ -1177,18 +1186,13 @@ export function useChat() {
       if (prev.text === text && prev.sessionId === sessionId && !prev.unread) return current;
       return { ...current, [profile]: { ...prev, text, sessionId, unread: false } };
     });
-  }, [items, profile, sessionId, surface]);
+  }, [historyPending, items, profile, sessionId, surface]);
 
   useEffect(() => {
     if (!roomId) return;
     rememberRoomLine(roomId, roomEvents);
     roomCache.current.set(roomId, roomEvents);
   }, [rememberRoomLine, roomEvents, roomId]);
-
-  useEffect(() => {
-    if (surface !== "bot" || selectedRef.current || historyPending || !sessionId) return;
-    historyCache.current.set(`bot:${profile}`, items);
-  }, [historyPending, items, profile, sessionId, surface]);
 
   const selectProfile = useCallback(
     async (name: string) => {

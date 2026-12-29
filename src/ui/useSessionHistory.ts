@@ -33,7 +33,6 @@ export type HistorySnapshot = SessionSnapshot & { stored_session_id?: string };
 /** Pending text follows the stored record even if its live handle changes. */
 export function useSessionQueue(
   sessionRef: RefObject<string | null>,
-  sendingRef: RefObject<boolean>,
   sendQueued: (text: string, onSubmit: () => void) => Promise<boolean>,
 ) {
   const queues = useRef(new Map<string, QueuedPrompt[]>());
@@ -55,7 +54,7 @@ export function useSessionQueue(
     editQueue: (id: string, text: string) => save(updateQueueText(current(), id, text)),
     removeQueue: (id: string) => save(removeQueuedPrompt(current(), id)),
     release(wasStreaming = true, streaming = false) {
-      if (!sessionRef.current || sendingRef.current) return;
+      if (!sessionRef.current) return;
       const items = current();
       if (!shouldReleaseQueue(wasStreaming, streaming, items.length)) return;
       const next = items[0]!;
@@ -73,18 +72,16 @@ export interface SessionHistoryDeps {
   clientRef: RefObject<HermesClient | null>;
   profileRef: RefObject<string>;
   surfaceRef: RefObject<Surface>;
-  sessionRef: RefObject<string | null>;
   selectedRef: RefObject<StoredSelection | null>;
   switchGen: RefObject<number>;
   gatewayBase: () => string;
   setItems: Dispatch<SetStateAction<TimelineItem[]>>;
-  setSessionId: Dispatch<SetStateAction<string | null>>;
+  invalidateSession: () => number;
   setHistoryPending: Dispatch<SetStateAction<boolean>>;
   setViewingStored: Dispatch<SetStateAction<boolean>>;
   setStoredTitle: Dispatch<SetStateAction<string>>;
   setChatLookupFailed: Dispatch<SetStateAction<boolean>>;
-  setActionError: Dispatch<SetStateAction<string>>;
-  applySnapshot: (snapshot: HistorySnapshot) => void;
+  installSession: (id: string, snapshot: HistorySnapshot) => void;
   noteAction: (method: string, error: unknown) => void;
   openProfileChat: (client: HermesClient, name: string) => Promise<void>;
 }
@@ -112,15 +109,13 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     clientRef,
     profileRef,
     surfaceRef,
-    sessionRef,
     selectedRef,
     switchGen,
     gatewayBase,
-    setSessionId,
+    invalidateSession,
     setHistoryPending,
     setChatLookupFailed,
-    setActionError,
-    applySnapshot,
+    installSession,
     noteAction,
     openProfileChat,
   } = deps;
@@ -167,11 +162,9 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     async (row: HistoryRow) => {
       const client = clientRef.current;
       if (!client || surfaceRef.current !== "bot") return;
-      const generation = ++switchGen.current;
+      const generation = invalidateSession();
       const name = profileRef.current;
       selectHistory(deps, row);
-      sessionRef.current = null;
-      setSessionId(null);
       setHistoryPending(true);
       try {
         const snapshot = await client.request<HistorySnapshot>("session.resume", {
@@ -179,13 +172,7 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
           session_id: row.id,
         });
         if (switchGen.current !== generation) return;
-        const id = requireSessionId("session.resume", snapshot.session_id);
-        sessionRef.current = id;
-        setSessionId(id);
-        applySnapshot(snapshot);
-        setHistoryPending(false);
-        setChatLookupFailed(false);
-        setActionError("");
+        installSession(requireSessionId("session.resume", snapshot.session_id), snapshot);
       } catch (error) {
         if (switchGen.current !== generation) return;
         setChatLookupFailed(true);
@@ -193,7 +180,7 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
         noteAction("session.resume", error);
       }
     },
-    [applySnapshot, noteAction],
+    [installSession, invalidateSession, noteAction],
   );
 
   const startConversation = useCallback(
@@ -214,14 +201,9 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
       // A failed create must leave an outstanding resume free to finish.
       switchGen.current++;
       selectHistory(deps, { id: created.stored_session_id || id, title: label, botChat: false });
-      sessionRef.current = id;
-      setSessionId(id);
-      applySnapshot(created);
-      setHistoryPending(false);
-      setChatLookupFailed(false);
-      setActionError("");
+      installSession(id, created);
     },
-    [applySnapshot, openStoredSession],
+    [installSession, openStoredSession],
   );
 
   const retryChat = useCallback(async () => {
