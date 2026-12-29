@@ -9,6 +9,45 @@ import { named } from "./gateways-ui";
 import { SavedConnectionCards } from "./connections-ui";
 import type { SavedConnection } from "../connections";
 
+const XMUSE_LOCAL_GATEWAY_URL = "http://127.0.0.1:9120";
+
+function GatewayServerField(props: {
+  t: (key: MessageKey) => string;
+  serverUrl: string;
+  setServerUrl: (value: string) => void;
+  hasPassword: boolean;
+}) {
+  return (
+    <>
+      <label>
+        {props.t("onboarding.server")}
+        <input
+          value={props.serverUrl}
+          placeholder={EXAMPLE_SERVER_URL}
+          onChange={(event) => props.setServerUrl(event.target.value)}
+          autoComplete="url"
+          spellCheck={false}
+          required
+          aria-describedby="onboarding-xmuse-hint"
+          data-testid="onboarding-server"
+        />
+      </label>
+      <p className="note" id="onboarding-xmuse-hint" data-testid="xmuse-gateway-hint">
+        {props.t("onboarding.xmuseHint").replace("{url}", XMUSE_LOCAL_GATEWAY_URL)}
+      </p>
+      <button
+        className="quiet"
+        type="button"
+        data-testid="xmuse-local-gateway"
+        disabled={props.serverUrl.trim() !== "" || props.hasPassword}
+        onClick={() => props.setServerUrl(XMUSE_LOCAL_GATEWAY_URL)}
+      >
+        {props.t("onboarding.xmuseLocal")}
+      </button>
+    </>
+  );
+}
+
 export function Onboarding(props: {
   t: (key: MessageKey) => string;
   locale: string;
@@ -149,18 +188,12 @@ export function Onboarding(props: {
               />
             </label>
           ) : (
-            <label>
-              {props.t("onboarding.server")}
-              <input
-                value={props.serverUrl}
-                placeholder={EXAMPLE_SERVER_URL}
-                onChange={(event) => props.setServerUrl(event.target.value)}
-                autoComplete="url"
-                spellCheck={false}
-                required
-                data-testid="onboarding-server"
-              />
-            </label>
+            <GatewayServerField
+              t={props.t}
+              serverUrl={props.serverUrl}
+              setServerUrl={props.setServerUrl}
+              hasPassword={password !== ""}
+            />
           )}
           <InsecureServerNote
             t={props.t}

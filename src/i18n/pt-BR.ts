@@ -26,6 +26,9 @@ export const ptBR = {
   "onboarding.title": "Entrar no Hermes",
   "onboarding.lead": "A senha fica guardada no chaveiro deste aparelho.",
   "onboarding.server": "Endereço do servidor",
+  "onboarding.xmuseHint":
+    "Gateway Webapp do XMuse: use {url} neste Mac ou o endereço HTTPS confiável no celular. Não use o console nem a porta 8642.",
+  "onboarding.xmuseLocal": "Usar Mac local",
   "onboarding.username": "Usuário",
   "onboarding.password": "Senha",
   "onboarding.submit": "Entrar",

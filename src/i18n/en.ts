@@ -24,6 +24,9 @@ export const en = {
   "onboarding.title": "Sign in to Hermes",
   "onboarding.lead": "Your password stays in this device's keychain.",
   "onboarding.server": "Server address",
+  "onboarding.xmuseHint":
+    "XMuse Webapp gateway: use {url} on this Mac or your trusted HTTPS URL on a phone. Do not use the console or port 8642.",
+  "onboarding.xmuseLocal": "Use local Mac",
   "onboarding.username": "Username",
   "onboarding.password": "Password",
   "onboarding.submit": "Sign in",

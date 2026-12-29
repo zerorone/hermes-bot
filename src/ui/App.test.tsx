@@ -131,6 +131,31 @@ describe("App against the mock gateway", () => {
     expect(find("sidebar")).toBeNull();
   });
 
+  it("shows XMuse gateway guidance and guards the local Mac shortcut", async () => {
+    const server = get("onboarding-server") as HTMLInputElement;
+    const password = host.querySelector<HTMLInputElement>("input[type=password]");
+    const hint = get("xmuse-gateway-hint");
+    const local = get("xmuse-local-gateway") as HTMLButtonElement;
+    expect(server.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(hint.textContent).toContain("XMuse");
+    expect(hint.textContent).toContain("http://127.0.0.1:9120");
+    expect(hint.textContent).toContain("HTTPS");
+    expect(hint.textContent).toContain("8642");
+    expect(local.type).toBe("button");
+    expect(local.disabled).toBe(false);
+    await click(local);
+    expect(server.value).toBe("http://127.0.0.1:9120");
+    expect(find("sidebar")).toBeNull();
+    expect(local.disabled).toBe(true);
+    await type(server, "");
+    expect(local.disabled).toBe(false);
+    await type(password!, "secret");
+    expect(local.disabled).toBe(true);
+    await click(get("cloud-mode"));
+    expect(find("xmuse-gateway-hint")).toBeNull();
+    expect(find("xmuse-local-gateway")).toBeNull();
+  });
+
   it("switches the sign-in form to Portuguese", async () => {
     const select = host.querySelector<HTMLSelectElement>("details.advanced select");
     if (!select) throw new Error("missing language select");
@@ -289,6 +314,10 @@ describe("App against the mock gateway", () => {
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
     await click(get("panel-toggle"));
     await waitFor(() => find("history-list") !== null, "the conversation list");
+    await waitFor(
+      () => find("session-s-files")?.querySelector("button") != null,
+      "the notebook conversation row",
+    );
     await click(get("session-s-files").querySelector("button")!);
     await waitFor(() => find("history-back") !== null, "the stored conversation");
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Notebook files");
