@@ -327,4 +327,28 @@ describe("gateway client", () => {
     expect(client.cursor("s-welcome")).toBeUndefined();
     client.close();
   });
+
+  it("rejects an attachment lost during replay", async () => {
+    const client = await connect();
+    await client.request("session.resume", { profile: "default", session_id: "s-budget" });
+    client.close();
+    await fetch(`${mock.url}/mock/hold`, { method: "POST" });
+    try {
+      const jar = await passwordLogin(mock.url, "demo", "demo");
+      const { ticket } = await mintGatewayTicket(mock.url, jar);
+      const start = mock.state.calls.length;
+      const socket = dial(gatewayWebSocketUrl(mock.url), websocketProtocols(ticket));
+      const attaching = client.attach(socket);
+      await expect
+        .poll(() =>
+          mock.state.calls.slice(start).some((call) => call.method === "session.events.since"),
+        )
+        .toBe(true);
+      socket.close();
+      await expect(attaching).rejects.toThrow("socket closed");
+    } finally {
+      client.close();
+      await fetch(`${mock.url}/mock/release`, { method: "POST" });
+    }
+  });
 });

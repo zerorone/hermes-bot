@@ -1,6 +1,6 @@
 import { unsupportedRequestError } from "../chat/clarify";
 import { acceptsServerRequest } from "../chat/native";
-import { classifyFrame, decodeFrames, encodeFrame, isMethodNotFound, RpcError } from "./frames";
+import { classifyFrame, decodeFrames, encodeFrame, RpcError } from "./frames";
 import type { GatewayEvent, ServerRequest } from "./frames";
 import type { FrameSocket } from "./socket";
 
@@ -117,14 +117,12 @@ export class HermesClient {
     const info = await ready;
     try {
       await this.request("client.capabilities", { server_requests: true }, 5000);
-    } catch (error) {
-      if (!isMethodNotFound(error)) {
-        // Advertising is required for server-driven prompts, but a timeout
-        // here should not discard an otherwise usable socket.
-      }
+    } catch {
+      // A refused or timed-out capability probe can leave the socket usable.
     }
-    if (info.heartbeat) this.startHeartbeat(generation);
     if (replayIds.length > 0) await this.replayAll();
+    if (this.socket !== socket) throw new Error("socket closed");
+    if (info.heartbeat) this.startHeartbeat(generation);
     return info;
   }
 

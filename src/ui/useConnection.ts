@@ -77,6 +77,22 @@ function normalizeThrown(error: unknown): unknown {
   return error;
 }
 
+function changedIdentity(
+  previous: Credentials | null,
+  next: Credentials | undefined,
+  cloud: boolean,
+) {
+  if (cloud) return true;
+  if (!next) return false;
+  return !previous || next.serverUrl !== previous.serverUrl || next.username !== previous.username;
+}
+
+async function openSocket(credentials: Credentials | null) {
+  if (isTauri()) return openTauriGateway();
+  if (!credentials) throw new ProtocolError("needs_login", "Sign in first.");
+  return openBrowserGateway(credentials.serverUrl, credentials.username, credentials.password);
+}
+
 async function readTauriStatus(): Promise<{
   server_url: string;
   username: string;
@@ -131,8 +147,7 @@ export function useConnection(deps: ConnectionDeps) {
   const applyScope = (connection: string, route: string) => {
     setRelayRoute(route);
     setGatewayRoute(route);
-    const owner = connection || (route ? "preview" : "");
-    setActiveConnection(route ? `${owner}@${route}` : owner);
+    setActiveConnection(route ? `${connection || "preview"}@${route}` : connection);
     // Boot and a sign-in both set the scope; only the first finds the marks.
     const left = takeLeftMarks(activeConnection());
     if (left) pendingNews.current = { ...left };
@@ -184,24 +199,12 @@ export function useConnection(deps: ConnectionDeps) {
     await depsRef.current.afterAttach(client);
   }, []);
 
-  const openSocket = useCallback(async (credentials?: Credentials) => {
-    if (isTauri()) return openTauriGateway();
-    const remembered = credentials ?? credentialsRef.current;
-    if (!remembered) throw new ProtocolError("needs_login", "Sign in first.");
-    return openBrowserGateway(remembered.serverUrl, remembered.username, remembered.password);
-  }, []);
-
   const connectWith = useCallback(
-    async (credentials?: Credentials, options?: { nested?: boolean }): Promise<Failure | null> => {
-      if (connectingRef.current && !options?.nested) return null;
+    async (credentials?: Credentials, { nested = false } = {}): Promise<Failure | null> => {
+      if (connectingRef.current && !nested) return null;
       connectingRef.current = true;
       stoppedRef.current = false;
-      const previous = credentialsRef.current;
-      const changedAccount =
-        credentials &&
-        (credentials.serverUrl !== previous?.serverUrl ||
-          credentials.username !== previous?.username);
-      if (clientRef.current && (changedAccount || options?.nested)) {
+      if (clientRef.current && changedIdentity(credentialsRef.current, credentials, nested)) {
         depsRef.current.beforeLeave();
         clearClient();
       }
@@ -225,7 +228,7 @@ export function useConnection(deps: ConnectionDeps) {
           const status = await readTauriStatus();
           applyScope(status?.connection_id ?? connection, status?.route ?? "");
         }
-        const socket = await openSocket(credentials);
+        const socket = await openSocket(credentialsRef.current);
         await attachClient(socket);
         return null;
       } catch (error) {
@@ -243,10 +246,10 @@ export function useConnection(deps: ConnectionDeps) {
         setPhase((current) => phaseAfterDialFailure(current, outcome.auth));
         return outcome.failure;
       } finally {
-        if (!options?.nested) connectingRef.current = false;
+        if (!nested) connectingRef.current = false;
       }
     },
-    [attachClient, clearClient, openSocket],
+    [attachClient, clearClient],
   );
 
   const connectCloud = useCallback(
@@ -307,7 +310,7 @@ export function useConnection(deps: ConnectionDeps) {
     connectingRef.current = true;
     try {
       const end = await reconnectLoop({
-        dial: async () => attachClient(await openSocket()),
+        dial: async () => attachClient(await openSocket(credentialsRef.current)),
         stopped: () => stoppedRef.current,
         // A phone drops the link in a lift, a tunnel, a train. Wait with
         // backoff and jitter instead of dialing without pause, and stay off the
@@ -317,6 +320,7 @@ export function useConnection(deps: ConnectionDeps) {
           sleepUnlessStopped(planRetry(attempt, radioOnline()).delayMs, () => stoppedRef.current),
         onError: (error) => logRequestFailure("reconnect", error),
         onRetry: (failure) => {
+          if (stoppedRef.current) return;
           setFailure(failure);
           setStatus("reconnecting");
         },
@@ -334,7 +338,7 @@ export function useConnection(deps: ConnectionDeps) {
     } finally {
       connectingRef.current = false;
     }
-  }, [attachClient, openSocket]);
+  }, [attachClient]);
 
   reconnectRef.current = reconnect;
 

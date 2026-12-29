@@ -6,6 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startMock } from "../../mock/gateway.mjs";
+import * as staging from "../attach/stage";
 import { declinedValue, saveLoginAnswer } from "../chat/native";
 import { HermesClient } from "../protocol/client";
 import { useChat } from "./useChat";
@@ -93,11 +94,27 @@ describe("useChat against the mock gateway", () => {
     return run((chat) => chat.connectWith({ serverUrl: ORIGIN, username, password }));
   }
 
+  async function control(action: "hold" | "drop" | "release") {
+    await act(async () => {
+      await fetch(`${ORIGIN}/mock/${action}`, { method: "POST" });
+    });
+  }
+
+  async function holdReplay() {
+    const start = mock.state.calls.length;
+    await control("hold");
+    await control("drop");
+    await waitFor(
+      (chat) =>
+        chat.status === "reconnecting" &&
+        mock.state.calls.slice(start).some((call) => call.method === "session.events.since"),
+      "the held replay",
+    );
+  }
+
   async function dropAndReconnect() {
     const start = mock.state.calls.length;
-    await act(async () => {
-      await fetch(`${ORIGIN}/mock/drop`, { method: "POST" });
-    });
+    await control("drop");
     // The socket opens before the transcript loads. Rooms are checked after it settles.
     await waitFor(
       (chat) =>
@@ -381,6 +398,152 @@ describe("useChat against the mock gateway", () => {
     expect(chat().sessionId).toBe(session);
   });
 
+  it("redials if the socket closes again while replay is pending", async () => {
+    await signIn();
+    await run((chat) => chat.startConversation("Travel"));
+    const id = chat().sessionId;
+    await holdReplay();
+    const start = mock.state.calls.length;
+    await control("drop");
+    await waitFor(
+      (chat) =>
+        chat.status === "open" ||
+        mock.state.calls.slice(start).some((call) => call.method === "session.events.since"),
+      "a new replay",
+    );
+    expect(chat().status).toBe("reconnecting");
+    expect(chat().sessionId).toBeNull();
+    await control("release");
+    await waitFor((chat) => chat.status === "open" && chat.sessionId === id, "restored chat");
+    expect(await run((chat) => chat.send("continue"))).toBe(true);
+  });
+
+  it("stays signed out when logout cancels a held replay", async () => {
+    await signIn();
+    await holdReplay();
+    await run((chat) => chat.logout());
+    await control("release");
+    expect(chat().phase).toBe("onboarding");
+    expect(chat().status).toBe("closed");
+    expect(chat().sessionId).toBeNull();
+  });
+
+  it("keeps an empty queue edit until the user fixes or removes it", async () => {
+    await signIn();
+    await run((chat) => chat.send("draft", [], "queue"));
+    const { id } = chat().queue[0]!;
+    await run((chat) => chat.editQueue(id, "   "));
+    await run((chat) => chat.send("first"));
+    await waitFor(
+      (chat) => messages(chat, "assistant").includes("Got it: first") && !chat.streaming,
+      "the first reply",
+    );
+    expect(chat().queue).toEqual([{ id, text: "   " }]);
+    expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toHaveLength(1);
+  });
+
+  it("keeps a queued prompt if the session switches while preparing its submission", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    await run((chat) => chat.openStoredSession(row));
+    await run((chat) => chat.send("draft", [], "queue"));
+    const original = staging.stageBot;
+    const stage = vi
+      .spyOn(staging, "stageBot")
+      .mockImplementationOnce(original)
+      .mockImplementationOnce(async () => {
+        await chat().backToBotChat();
+        return { notes: [], files: [] };
+      });
+    try {
+      await run((chat) => chat.send("first"));
+      await waitFor((chat) => chat.sessionId === "s-bot-default", "the switch before submit");
+      expect(chat().queue).toEqual([]);
+      await run((chat) => chat.openStoredSession(row));
+      expect(chat().queue.map((item) => item.text)).toEqual(["draft"]);
+      expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toHaveLength(1);
+    } finally {
+      stage.mockRestore();
+    }
+  });
+
+  it("does not requeue a dispatched prompt when its acknowledgement is lost", async () => {
+    await signIn();
+    await run((chat) => chat.send("once", [], "queue"));
+    const original = HermesClient.prototype.submitPrompt;
+    const submit = vi
+      .spyOn(HermesClient.prototype, "submitPrompt")
+      .mockImplementationOnce(original)
+      .mockImplementationOnce(async function (this: HermesClient, params) {
+        await original.call(this, params);
+        throw new Error("acknowledgement lost");
+      });
+    try {
+      await run((chat) => chat.send("first"));
+      await waitFor(
+        (chat) => messages(chat, "assistant").includes("Got it: once") && !chat.streaming,
+        "the actual queued reply",
+      );
+      expect(chat().queue).toEqual([]);
+      expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toHaveLength(2);
+    } finally {
+      submit.mockRestore();
+    }
+  });
+
+  it("keeps a queued prompt with its original history when a turn finishes offline", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    await run((chat) => chat.openStoredSession(row));
+    await run((chat) => chat.send("STATUS quote"));
+    await run((chat) => chat.send("only for the quote", [], "queue"));
+    await holdReplay();
+    const quote = mock.state.sessions.default.find((session) => session.title === row.title)!;
+    await waitFor(
+      () => quote.messages.at(-1)?.text === "Got it: STATUS quote",
+      "the offline reply",
+    );
+    await control("release");
+    await waitFor((chat) => chat.sessionId === row.id && !chat.streaming, "quote restored");
+    expect(chat().queue.map((item) => item.text)).toEqual(["only for the quote"]);
+
+    await run((chat) => chat.backToBotChat());
+    await run((chat) => chat.send("default only"));
+    await waitFor(
+      (chat) => messages(chat, "assistant").includes("Got it: default only") && !chat.streaming,
+      "default reply",
+    );
+    expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+      { params: { session_id: row.id, text: "STATUS quote" } },
+      { params: { session_id: "s-bot-default", text: "default only" } },
+    ]);
+    expect(chat().queue).toEqual([]);
+    await run((chat) => chat.openStoredSession(row));
+    expect(chat().queue.map((item) => item.text)).toEqual(["only for the quote"]);
+    await run((chat) => chat.editQueue(chat.queue[0]!.id, "updated quote"));
+    await run((chat) => chat.send("continue the quote"));
+    await waitFor(
+      (chat) => messages(chat, "assistant").includes("Got it: updated quote") && !chat.streaming,
+      "the queued reply in the original chat",
+    );
+    expect(chat().queue).toEqual([]);
+  });
+
+  it("finishes an outstanding resume when creating another conversation fails", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((row) => row.title === "Old quote")!;
+    const [, creation] = await run((chat) =>
+      Promise.allSettled([chat.openStoredSession(row), chat.startConversation("Bot Chat")]),
+    );
+    expect(creation.status).toBe("rejected");
+    expect(chat().historyPending).toBe(false);
+    expect(chat().sessionId).toBe(row.id);
+    expect(chat().storedTitle).toBe(row.title);
+  });
+
   it("resumes the selected history and sends the next message there exactly once", async () => {
     await signIn();
     const rows = await run((chat) => chat.loadHistory(""));
@@ -420,6 +583,15 @@ describe("useChat against the mock gateway", () => {
         session_id: row.id,
       });
       expect(chat().sessionId).toBe("live-first");
+      // The mock rejects this unknown handle, but records the actual prompt.submit frame.
+      expect(await run((chat) => chat.send("live only"))).toBe(false);
+      expect(
+        mock.state.calls.find((call) => call.method === "prompt.submit")?.params,
+      ).toMatchObject({
+        profile: "default",
+        session_id: "live-first",
+        text: "live only",
+      });
     } finally {
       request.mockRestore();
     }
@@ -485,6 +657,7 @@ describe("useChat against the mock gateway", () => {
     await signIn();
     await run((chat) => chat.startConversation("Trip draft"));
     const previous = chat().sessionId;
+    await run((chat) => chat.send("local draft", [], "queue"));
     await run((chat) => chat.setTasksOpen(true));
     await run((chat) => chat.logout());
     expect(chat().phase).toBe("onboarding");
@@ -495,6 +668,7 @@ describe("useChat against the mock gateway", () => {
     expect(chat().tasksOpen).toBe(false);
     expect(chat().viewingStored).toBe(false);
     expect(chat().storedTitle).toBe("");
+    expect(chat().queue).toEqual([]);
 
     const start = mock.state.calls.length;
     await signIn();
@@ -502,6 +676,9 @@ describe("useChat against the mock gateway", () => {
     expect(mock.state.calls.slice(start).some((call) => call.params.session_id === previous)).toBe(
       false,
     );
+    const rows = await run((chat) => chat.loadHistory(""));
+    await run((chat) => chat.openStoredSession(rows.find((row) => row.id === previous)!));
+    expect(chat().queue).toEqual([]);
   });
 
   it("drops the selected conversation when switching accounts on the same gateway", async () => {

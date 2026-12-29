@@ -105,21 +105,18 @@ import { useBotActions } from "./useBotActions";
 import { useBotSettings } from "./useBotSettings";
 import { useModels } from "./useModels";
 import { useRoomActions } from "./useRoomActions";
-import { useSessionHistory, type StoredSelection } from "./useSessionHistory";
+import {
+  useSessionHistory,
+  useSessionQueue,
+  type HistorySnapshot,
+  type StoredSelection,
+} from "./useSessionHistory";
 import { useTaskActions } from "./useTaskActions";
 import { phoneApp } from "./phone-nav";
 import { readSidePanelOpen } from "./side-panel-state";
 import { HermesClient } from "../protocol/client";
 import { explainFailure, FeatureError, type Failure } from "../protocol/failure";
 import { shouldRedial, type LinkStatus } from "../chat/connection";
-import {
-  dequeuePrompt,
-  enqueuePrompt,
-  removeQueuedPrompt,
-  shouldReleaseQueue,
-  updateQueueText,
-  type QueuedPrompt,
-} from "../chat/queue";
 import {
   indicatorAfterSnapshot,
   interruptGeneration,
@@ -256,14 +253,19 @@ export function useChat() {
   const [prompts, setPrompts] = useState<ShownPrompt[]>([]);
   const [waiting, setWaiting] = useState<Waiting[]>([]);
   const settledRef = useRef<Map<string, ShownPrompt[]>>(new Map());
-  const [queue, setQueue] = useState<QueuedPrompt[]>([]);
-  const queueRef = useRef(queue);
   const promptsRef = useRef(prompts);
   const sendRef = useRef<
-    (text: string, drafts?: ComposerDraft[], mode?: SendMode) => Promise<boolean>
+    (
+      text: string,
+      drafts?: ComposerDraft[],
+      mode?: SendMode,
+      onSubmit?: () => void,
+    ) => Promise<boolean>
   >(async () => false);
   const interruptRef = useRef<() => Promise<void>>(async () => {});
-  queueRef.current = queue;
+  const pending = useSessionQueue(sessionRef, sendingRef, (text, onSubmit) =>
+    sendRef.current(text, [], "send", onSubmit),
+  );
   promptsRef.current = prompts;
   const [streaming, setStreaming] = useState(false);
   const [working, setWorking] = useState<WorkingState>(emptyWorking);
@@ -333,8 +335,10 @@ export function useChat() {
 
   useEffect(() => {
     if (indicator.working || indicator.ended || indicator.idleSince == null) return;
+    const generation = switchGen.current;
     const wait = Math.max(0, INDICATOR_GRACE_MS - (Date.now() - indicator.idleSince));
     const timer = window.setTimeout(() => {
+      if (switchGen.current !== generation) return;
       setIndicator((state) => {
         if (state.working || state.ended || state.idleSince == null) return state;
         return reduceIndicator(state, { type: "tick", now: Date.now() });
@@ -346,14 +350,10 @@ export function useChat() {
       setStreaming(false);
       const release = releaseQueueRef.current;
       releaseQueueRef.current = false;
-      if (!release || queueRef.current.length === 0) return;
-      const { next, rest } = dequeuePrompt(queueRef.current);
-      queueRef.current = rest;
-      setQueue(queueRef.current);
-      void sendRef.current(next?.text ?? "", [], "send");
+      if (release) pending.release();
     }, wait);
     return () => window.clearTimeout(timer);
-  }, [indicator.ended, indicator.idleSince, indicator.working]);
+  }, [indicator.ended, indicator.idleSince, indicator.working, sessionId]);
 
   useEffect(() => {
     if (!streaming || status !== "open") return;
@@ -382,10 +382,12 @@ export function useChat() {
     setLocaleState(next);
   }, []);
 
-  const applySnapshot = useCallback((snapshot: SessionSnapshot) => {
+  const applySnapshot = useCallback((snapshot: HistorySnapshot) => {
     setItems(snapshotItems(snapshot));
     const owner = profileRef.current;
     const id = snapshot.session_id || sessionRef.current || "";
+    releaseQueueRef.current = false;
+    pending.select(owner, selectedRef.current?.id ?? snapshot.stored_session_id ?? id);
     const running = snapshotRunning(snapshot);
     const generation = snapshotGeneration(snapshot);
     turnRef.current = onSnapshot(turnRef.current, id, running, generation);
@@ -1055,12 +1057,7 @@ export function useChat() {
         if (kind === "idle") releaseQueueRef.current = keepStreaming;
         else if (kind !== "ignore") releaseQueueRef.current = false;
         turnRef.current = view;
-        if (shouldReleaseQueue(wasStreaming, view.streaming, queueRef.current.length)) {
-          const { next, rest } = dequeuePrompt(queueRef.current);
-          queueRef.current = rest;
-          setQueue(queueRef.current);
-          void sendRef.current(next?.text ?? "", [], "send");
-        }
+        pending.release(wasStreaming, view.streaming);
         setStreaming(view.streaming);
         const showLive =
           view.held == null &&
@@ -1298,15 +1295,15 @@ export function useChat() {
       text: string,
       drafts: ComposerDraft[] = [],
       mode: SendMode = "send",
+      onSubmit = () => {},
     ): Promise<boolean> => {
       const client = clientRef.current;
       if (surfaceRef.current === "bot" && !sessionRef.current) return false;
       const trimmed = text.trim();
       const routed = mode === "send" ? classifySlash(trimmed) : { mode, text: trimmed };
       if (routed.mode === "queue") {
-        if (!routed.text) return false;
-        queueRef.current = enqueuePrompt(queueRef.current, routed.text, crypto.randomUUID());
-        setQueue(queueRef.current);
+        if (!routed.text || !sessionRef.current) return false;
+        pending.enqueue(routed.text);
         return true;
       }
       if (routed.mode === "stop-send") {
@@ -1335,6 +1332,7 @@ export function useChat() {
                   ? "prompt.background"
                   : "slash.exec";
           try {
+            onSubmit();
             await client.request(method, params);
             setActionError("");
             return true;
@@ -1447,6 +1445,7 @@ export function useChat() {
               now: Date.now(),
             }),
           );
+          onSubmit();
           await client.submitPrompt({ profile: profileRef.current, session_id: id, text: body });
           setActionError("");
           return true;
@@ -1631,8 +1630,7 @@ export function useChat() {
     lastPromptRef.current = "";
     releaseQueueRef.current = false;
     turnRef.current = idleTurn();
-    queueRef.current = [];
-    setQueue([]);
+    pending.clear();
     setHistoryPending(false);
     setActionError("");
     setBotPreviews({});
@@ -1716,16 +1714,6 @@ export function useChat() {
     loadRoster,
   });
 
-  const editQueue = useCallback((id: string, text: string) => {
-    queueRef.current = updateQueueText(queueRef.current, id, text);
-    setQueue(queueRef.current);
-  }, []);
-
-  const removeQueue = useCallback((id: string) => {
-    queueRef.current = removeQueuedPrompt(queueRef.current, id);
-    setQueue(queueRef.current);
-  }, []);
-
   const { models, modelId, reasoning, fastMode, loadProfileModels, loadModels, applyModel } =
     useModels({
       clientRef,
@@ -1805,9 +1793,9 @@ export function useChat() {
     historyPending,
     prompts,
     waiting,
-    queue,
-    editQueue,
-    removeQueue,
+    queue: sessionId ? pending.queue : [],
+    editQueue: pending.editQueue,
+    removeQueue: pending.removeQueue,
     models,
     modelId,
     reasoning,
