@@ -26,6 +26,8 @@ export const en = {
   "onboarding.server": "Server address",
   "onboarding.xmuseHint":
     "XMuse Webapp gateway: use {url} on this Mac or your trusted HTTPS URL on a phone. Do not use the console or port 8642.",
+  "onboarding.xmusePhoneHint":
+    "XMuse Webapp gateway: enter your trusted HTTPS gateway URL. Do not use the console or port 8642.",
   "onboarding.xmuseLocal": "Use local Mac",
   "onboarding.username": "Username",
   "onboarding.password": "Password",

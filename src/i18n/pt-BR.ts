@@ -28,6 +28,8 @@ export const ptBR = {
   "onboarding.server": "Endereço do servidor",
   "onboarding.xmuseHint":
     "Gateway Webapp do XMuse: use {url} neste Mac ou o endereço HTTPS confiável no celular. Não use o console nem a porta 8642.",
+  "onboarding.xmusePhoneHint":
+    "Gateway Webapp do XMuse: informe o endereço HTTPS confiável do gateway. Não use o console nem a porta 8642.",
   "onboarding.xmuseLocal": "Usar Mac local",
   "onboarding.username": "Usuário",
   "onboarding.password": "Senha",
