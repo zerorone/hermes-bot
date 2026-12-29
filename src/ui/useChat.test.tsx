@@ -287,18 +287,72 @@ describe("useChat against the mock gateway", () => {
     ]);
   });
 
+  const file = {
+    id: "note",
+    kind: "file",
+    name: "note.txt",
+    size: 6,
+    mime: "text/plain",
+    progress: 100,
+    error: "",
+    uploadedPath: "/uploads/note.txt",
+  } as const;
+
+  it("keeps retry with its original generation on a late submit failure", async () => {
+    await signIn();
+    const row = await oldQuote();
+    const submit = vi
+      .spyOn(HermesClient.prototype, "submitPrompt")
+      .mockImplementationOnce(async () => {
+        await chat().openStoredSession(row);
+        chat().noteAction("current", new Error("keep this"));
+        throw new Error("late refusal");
+      });
+    try {
+      expect(await run((chat) => chat.send("private"))).toBe(false);
+      expect(chat().actionError).toContain("keep this");
+      expect(await run((chat) => chat.retryLive())).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
+    } finally {
+      submit.mockRestore();
+    }
+  });
+
+  it("allows manual retry of this prompt but not after another file fails to stage", async () => {
+    await signIn();
+    const submit = vi
+      .spyOn(HermesClient.prototype, "submitPrompt")
+      .mockRejectedValueOnce(new Error("refused"));
+    try {
+      expect(await run((chat) => chat.send("original"))).toBe(false);
+      expect(chat().live.slots.some((slot) => slot.retry)).toBe(true);
+      expect(await run((chat) => chat.retryLive())).toBe(true);
+      await waitFor((chat) => !chat.streaming, "retried reply");
+      await run((chat) => chat.selectProfile("pesquisa"));
+      const stage = vi
+        .spyOn(staging, "stageBot")
+        .mockRejectedValueOnce(new Error("attachment refused"));
+      try {
+        expect(await run((chat) => chat.send("", [file]))).toBe(false);
+        expect(await run((chat) => chat.retryLive())).toBe(false);
+        expect(chat().live.slots.some((slot) => slot.retry)).toBe(false);
+      } finally {
+        stage.mockRestore();
+      }
+      expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+        { params: { session_id: "s-bot-default", text: "original" } },
+      ]);
+    } finally {
+      submit.mockRestore();
+    }
+  });
+
   it("sends a file alone and rejects stale or concurrent submissions", async () => {
     await signIn();
-    const file = {
-      id: "note",
-      kind: "file",
-      name: "note.txt",
-      size: 6,
-      mime: "text/plain",
-      progress: 100,
-      error: "",
-      uploadedPath: "/uploads/note.txt",
-    } as const;
+    expect(await run((chat) => chat.send("enqueue", [file], "queue"))).toBe(false);
+    expect(await run((chat) => chat.send("/btw ask", [file]))).toBe(false);
+    expect(chat().queue).toEqual([]);
+    expect(mock.state.calls.some((call) => call.method === "prompt.btw")).toBe(false);
     const row = await oldQuote();
     const [switched] = await run((chat) =>
       Promise.all([chat.send("", [file]), chat.openStoredSession(row)]),
@@ -540,6 +594,33 @@ describe("useChat against the mock gateway", () => {
     expect(chat().surface).toBe("bot");
   });
 
+  it("keeps queued prompts through a display edit and a profile rename", async () => {
+    await signIn();
+    const rename = (name: string, next: string) =>
+      run((chat) => chat.updateBot(name, { name: next, description: "", color: "" }));
+    await run((chat) => chat.send("default only", [], "queue"));
+    await rename("default", "Home");
+    await run((chat) => chat.selectProfile("pesquisa"));
+    const id = chat().sessionId;
+    await run((chat) => chat.send("renamed only", [], "queue"));
+    await expect(rename("pesquisa", "default")).rejects.toThrow();
+    expect(chat().queue.map((item) => item.text)).toEqual(["renamed only"]);
+    await rename("pesquisa", "notes");
+    expect(chat().profile).toBe("notes");
+    expect(chat().queue.map((item) => item.text)).toEqual(["renamed only"]);
+    await run((chat) => chat.send("first"));
+    await waitFor(
+      (chat) => messages(chat, "assistant").includes("Got it: renamed only"),
+      "renamed queue",
+    );
+    expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toMatchObject([
+      { params: { profile: "notes", session_id: id, text: "first" } },
+      { params: { profile: "notes", session_id: id, text: "renamed only" } },
+    ]);
+    await run((chat) => chat.selectProfile("default"));
+    expect(chat().queue.map((item) => item.text)).toEqual(["default only"]);
+  });
+
   it("opens a room and returns to a bot", async () => {
     await signIn();
     await waitFor((chat) => chat.rooms.length > 0, "the room list");
@@ -621,6 +702,8 @@ describe("useChat against the mock gateway", () => {
     await dropAndReconnect();
     expect(chat().chatLookupFailed).toBe(true);
     expect(chat().actionError).toContain("profile unavailable");
+    await run((chat) => chat.retryChat());
+    expect(chat().actionError).toContain("profile unavailable");
     expect(chat().sessionId).toBeNull();
     expect(await run((chat) => chat.send("private"))).toBe(false);
     const calls = mock.state.calls.slice(start);
@@ -630,6 +713,8 @@ describe("useChat against the mock gateway", () => {
       ),
     ).toEqual([]);
     Object.assign(mock.state, { profiles });
+    await run((chat) => chat.retryChat());
+    expect(chat().sessionId).toBe(id);
     await dropAndReconnect();
     expect(chat().sessionId).toBe(id);
     expect(chat().actionError).toBe("");

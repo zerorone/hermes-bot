@@ -25,6 +25,7 @@ export interface BotActionDeps {
   setActionError: Dispatch<SetStateAction<string>>;
   setDrawerOpen: Dispatch<SetStateAction<boolean>>;
   noteAction: (method: string, error: unknown) => void;
+  onProfileRenamed: (from: string, to: string) => void;
   openProfileChat: (client: HermesClient, name: string) => Promise<void>;
   refreshBotPreviews: (client: HermesClient, rows: ProfileRow[]) => Promise<void>;
   refreshRoomList: (client: HermesClient) => Promise<unknown>;
@@ -174,7 +175,9 @@ export function useBotActions(deps: BotActionDeps) {
           setActionError("");
           return { ...(current ?? { name }), name, display_name: display, description };
         }
+        if (clientRef.current !== client) return null;
         const nextName = renamed.name || requested;
+        deps.onProfileRenamed(name, nextName);
         setAvatarColors(renameAvatarColor(server, name, nextName));
         setBotPreviews((currentPreviews) => {
           if (!currentPreviews[name]) return currentPreviews;
@@ -193,6 +196,7 @@ export function useBotActions(deps: BotActionDeps) {
         } catch {
           // The profile directory move can pause the gateway. Keep the local row.
         }
+        if (clientRef.current !== client) return null;
         setProfiles(rows);
         if (profileRef.current === name) {
           try {

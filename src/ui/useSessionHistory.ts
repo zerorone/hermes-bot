@@ -35,6 +35,7 @@ export function useSessionQueue(
   sessionRef: RefObject<string | null>,
   sendQueued: (text: string, onSubmit: () => void) => Promise<boolean>,
 ) {
+  const profiles = useRef(new Map<string, Map<string, QueuedPrompt[]>>());
   const queues = useRef(new Map<string, QueuedPrompt[]>());
   const key = useRef("");
   const [queue, setQueue] = useState<QueuedPrompt[]>([]);
@@ -47,8 +48,16 @@ export function useSessionQueue(
   return {
     queue,
     select(profile: string, storedId: string) {
-      key.current = JSON.stringify([profile, storedId]);
+      queues.current = profiles.current.get(profile) ?? new Map();
+      profiles.current.set(profile, queues.current);
+      key.current = storedId;
       setQueue(current());
+    },
+    renameProfile(from: string, to: string) {
+      const records = profiles.current.get(from);
+      if (!records) return;
+      profiles.current.delete(from);
+      profiles.current.set(to, records);
     },
     enqueue: (text: string) => save(enqueuePrompt(current(), text, crypto.randomUUID())),
     editQueue: (id: string, text: string) => save(updateQueueText(current(), id, text)),
@@ -62,6 +71,7 @@ export function useSessionQueue(
       void sendQueued(next.text, () => save(removeQueuedPrompt(current(), next.id)));
     },
     clear() {
+      profiles.current.clear();
       queues.current.clear();
       setQueue([]);
     },
@@ -109,7 +119,6 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     clientRef,
     profileRef,
     surfaceRef,
-    selectedRef,
     switchGen,
     gatewayBase,
     invalidateSession,
@@ -206,14 +215,7 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     [installSession, openStoredSession],
   );
 
-  const retryChat = useCallback(async () => {
-    const selected = selectedRef.current;
-    if (selected?.profile === profileRef.current) return openStoredSession(selected);
-    await backToBotChat();
-  }, [backToBotChat, openStoredSession]);
-
   return {
-    retryChat,
     loadHistory,
     changeSession,
     exportSession,

@@ -280,7 +280,7 @@ export function useChat() {
   const [debugPath, setDebugPath] = useState("");
   const [indicator, setIndicator] = useState<IndicatorHold>(() => freshIndicator());
   const live = indicator.activity;
-  const lastPromptRef = useRef("");
+  const lastPromptRef = useRef<{ generation: number; text: string } | null>(null);
   const [tasksOpen, setTasksOpenState] = useState(readSidePanelOpen);
   const tasksOpenRef = useRef(tasksOpen);
   const [sessionListEpoch, setSessionListEpoch] = useState(0);
@@ -1087,7 +1087,7 @@ export function useChat() {
     return client;
   }, [applySnapshot, loadPanel, loadRoomLog, refreshRoomList, refreshRoomPreviews]);
 
-  const afterAttach = useCallback(
+  const restoreChat = useCallback(
     async (client: HermesClient) => {
       try {
         await loadProfiles(client);
@@ -1097,9 +1097,23 @@ export function useChat() {
         setChatLookupFailed(true);
         noteAction(error instanceof FeatureError ? error.method : "profiles.list", error);
       }
-      await loadRoomsCapability(client);
     },
-    [loadProfiles, loadRoomsCapability, noteAction],
+    [loadProfiles, noteAction],
+  );
+
+  const retryChat = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client || surfaceRef.current !== "bot") return;
+    if (selectedRef.current) return restoreChat(client);
+    return history.backToBotChat();
+  }, [restoreChat, history.backToBotChat]);
+
+  const afterAttach = useCallback(
+    async (client: HermesClient) => {
+      await restoreChat(client);
+      if (client === clientRef.current) await loadRoomsCapability(client);
+    },
+    [restoreChat, loadRoomsCapability],
   );
 
   /** Boot: turn the Tauri debug log on before the first dial, as stored. */
@@ -1262,6 +1276,7 @@ export function useChat() {
     setDrawerOpen,
     noteAction,
     openProfileChat,
+    onProfileRenamed: pending.renameProfile,
     refreshBotPreviews,
     refreshRoomList,
     loadProfiles,
@@ -1309,7 +1324,7 @@ export function useChat() {
       if (!trimmed && drafts.length === 0) return false;
       const routed = mode === "send" ? classifySlash(trimmed) : { mode, text: trimmed };
       if (routed.mode === "queue") {
-        if (inRoom || !routed.text) return false;
+        if (inRoom || drafts.length || !routed.text) return false;
         pending.enqueue(routed.text);
         return true;
       }
@@ -1322,7 +1337,7 @@ export function useChat() {
       sendingRef.current = true;
       try {
         if (!inRoom && routed.mode !== "send") {
-          if (!routed.text) return false;
+          if (drafts.length || !routed.text) return false;
           const params = {
             session_id: id,
             profile: profileRef.current,
@@ -1404,6 +1419,7 @@ export function useChat() {
             return false;
           }
         }
+        lastPromptRef.current = null;
         try {
           const staged = await stageBot(
             (method, params) => client.request(method, params),
@@ -1414,7 +1430,7 @@ export function useChat() {
           if (switchGen.current !== generation) return false;
           const body = outgoingText(trimmed, staged.notes);
           if (!body) return false;
-          lastPromptRef.current = body;
+          lastPromptRef.current = { generation, text: body };
           setItems((current) => {
             const last = current.at(-1);
             if (
@@ -1448,16 +1464,19 @@ export function useChat() {
           );
           onSubmit();
           await client.submitPrompt({ profile: profileRef.current, session_id: id, text: body });
+          if (switchGen.current !== generation) return false;
           setActionError("");
           return true;
         } catch (error) {
+          if (switchGen.current !== generation) return false;
+          const retry = lastPromptRef.current !== null;
           setStreaming(false);
           setWorking((current) => failSession(current, id, profileRef.current));
           setIndicator((state) =>
             reduceIndicator(state, {
               type: "terminal",
               end: "error",
-              activity: errorActivity(Date.now(), emptyWork(), true),
+              activity: errorActivity(Date.now(), emptyWork(), retry),
               now: Date.now(),
             }),
           );
@@ -1523,9 +1542,9 @@ export function useChat() {
   interruptRef.current = interrupt;
 
   const retryLive = useCallback(async () => {
-    const text = lastPromptRef.current;
-    if (!text) return false;
-    return sendRef.current(text, [], "send");
+    const prompt = lastPromptRef.current;
+    if (prompt?.generation !== switchGen.current) return false;
+    return sendRef.current(prompt.text, [], "send");
   }, []);
 
   const lockClarify = useCallback((id: string | number, qid: string, answerText: string | null) => {
@@ -1614,7 +1633,7 @@ export function useChat() {
     roomCache.current.clear();
     settledRef.current.clear();
     fencesRef.current.clear();
-    lastPromptRef.current = "";
+    lastPromptRef.current = null;
     turnRef.current = idleTurn();
     pending.clear();
     setHistoryPending(false);
@@ -1755,6 +1774,7 @@ export function useChat() {
     viewingStored,
     storedTitle,
     ...history,
+    retryChat,
     openStoredSession,
     ...botSettings,
     saveJob,
