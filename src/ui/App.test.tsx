@@ -156,6 +156,25 @@ describe("App against the mock gateway", () => {
     expect(find("xmuse-local-gateway")).toBeNull();
   });
 
+  it("hides the local Mac shortcut on Android", async () => {
+    document.documentElement.classList.add("android");
+    try {
+      await click(get("cloud-mode"));
+      await click(get("gateway-mode"));
+      const server = get("onboarding-server");
+      const hint = get("xmuse-gateway-hint");
+      expect(server.getAttribute("aria-describedby")).toBe(hint.id);
+      expect(hint.textContent).toContain("XMuse");
+      expect(hint.textContent).toContain("HTTPS");
+      expect(hint.textContent).toContain("8642");
+      expect(hint.textContent).not.toContain("127.0.0.1");
+      expect(hint.textContent).not.toContain("Mac");
+      expect(find("xmuse-local-gateway")).toBeNull();
+    } finally {
+      document.documentElement.classList.remove("android");
+    }
+  });
+
   it("switches the sign-in form to Portuguese", async () => {
     const select = host.querySelector<HTMLSelectElement>("details.advanced select");
     if (!select) throw new Error("missing language select");

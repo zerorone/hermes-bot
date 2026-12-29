@@ -7,6 +7,7 @@ import { InsecureServerNote } from "./insecure-server-note";
 import { isAuthFailure } from "../protocol/failure";
 import { named } from "./gateways-ui";
 import { SavedConnectionCards } from "./connections-ui";
+import { phoneApp } from "./phone-nav";
 import type { SavedConnection } from "../connections";
 
 const XMUSE_LOCAL_GATEWAY_URL = "http://127.0.0.1:9120";
@@ -17,6 +18,10 @@ function GatewayServerField(props: {
   setServerUrl: (value: string) => void;
   hasPassword: boolean;
 }) {
+  const onPhone = phoneApp();
+  const hint = onPhone
+    ? props.t("onboarding.xmusePhoneHint")
+    : props.t("onboarding.xmuseHint").replace("{url}", XMUSE_LOCAL_GATEWAY_URL);
   return (
     <>
       <label>
@@ -33,17 +38,19 @@ function GatewayServerField(props: {
         />
       </label>
       <p className="note" id="onboarding-xmuse-hint" data-testid="xmuse-gateway-hint">
-        {props.t("onboarding.xmuseHint").replace("{url}", XMUSE_LOCAL_GATEWAY_URL)}
+        {hint}
       </p>
-      <button
-        className="quiet"
-        type="button"
-        data-testid="xmuse-local-gateway"
-        disabled={props.serverUrl.trim() !== "" || props.hasPassword}
-        onClick={() => props.setServerUrl(XMUSE_LOCAL_GATEWAY_URL)}
-      >
-        {props.t("onboarding.xmuseLocal")}
-      </button>
+      {!onPhone && (
+        <button
+          className="quiet"
+          type="button"
+          data-testid="xmuse-local-gateway"
+          disabled={props.serverUrl.trim() !== "" || props.hasPassword}
+          onClick={() => props.setServerUrl(XMUSE_LOCAL_GATEWAY_URL)}
+        >
+          {props.t("onboarding.xmuseLocal")}
+        </button>
+      )}
     </>
   );
 }
