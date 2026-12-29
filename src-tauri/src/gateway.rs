@@ -41,10 +41,14 @@ struct Session {
     connection: String,
     login: Login,
     client: reqwest::Client,
-    reauth: Arc<Mutex<()>>,
 }
 
 impl Session {
+    fn matches(&self, saved: &Login) -> bool {
+        self.login.access_token == saved.access_token
+            && self.login.refresh_token == saved.refresh_token
+    }
+
     fn new(generation: u64, connection: String, login: Login) -> Result<Self, String> {
         // 每次登录独占 cookie jar，旧请求的 Set-Cookie 不能覆盖新身份。
         let client = reqwest::Client::builder()
@@ -57,8 +61,54 @@ impl Session {
             connection,
             login,
             client,
-            reauth: Arc::default(),
         })
+    }
+
+    async fn upgrade(self, ticket: String) -> Result<(Self, Socket, Vec<String>), String> {
+        let login = &self.login;
+        let url = websocket_url(&login.api_base())?;
+        let request = if login.relay.is_empty() {
+            websocket_request(&url, &ticket)?
+        } else {
+            relay_websocket_request(&url, &ticket, &login.server_url)?
+        };
+        let hidden = vec![
+            ticket,
+            login.password.clone(),
+            login.access_token.clone(),
+            login.refresh_token.clone(),
+        ];
+        let (stream, response) =
+            tokio_tungstenite::connect_async(request)
+                .await
+                .map_err(|error| {
+                    let refs = secret_refs(&hidden);
+                    let relayed = match &error {
+                        tokio_tungstenite::tungstenite::Error::Http(answer)
+                            if !login.relay.is_empty() =>
+                        {
+                            relay_socket_failure(answer.status().as_u16())
+                        }
+                        _ => None,
+                    };
+                    relayed
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("network|{}", redact(&error.to_string(), &refs)))
+                })?;
+        let selected = response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        // The relay accepts with whatever the other gateway chose; a gateway
+        // that admits a query ticket may choose none.
+        let relayed_plain = !login.relay.is_empty() && selected.is_empty();
+        if selected != GATEWAY_PROTOCOL && !relayed_plain {
+            let message = "protocol|server did not select hermes-gateway-v1";
+            return Err(message.into());
+        }
+
+        Ok((self, stream, hidden))
     }
 }
 
@@ -137,6 +187,7 @@ impl State {
 #[derive(Clone)]
 pub struct Gateway {
     state: Arc<Mutex<State>>,
+    reauth: Arc<Mutex<()>>,
     secrets_dir: PathBuf,
     debug: Arc<DebugLog>,
 }
@@ -147,6 +198,7 @@ impl Gateway {
     pub fn new(debug: Arc<DebugLog>, secrets_dir: PathBuf) -> Self {
         Self {
             state: Arc::default(),
+            reauth: Arc::default(),
             secrets_dir,
             debug,
         }
@@ -213,15 +265,7 @@ impl Gateway {
 
     async fn dial(&self, generation: u64) -> Result<(Session, Socket, Vec<String>), String> {
         install_crypto();
-        let dir = self.secrets_dir.clone();
-        let (connection, mut login) =
-            tokio::task::spawn_blocking(move || crate::connections::active_login(&dir))
-                .await
-                .map_err(|_| "locked|Could not read saved sign-in".to_string())??
-                .and_then(|(connection, login)| login.map(|login| (connection, login)))
-                .ok_or_else(|| "invalid_credentials|Sign in first".to_string())?;
-        login.relay = connection.route;
-        let mut session = Session::new(generation, connection.id, login)?;
+        let mut session = self.dial_session(generation).await?;
         if !session.login.is_oauth()
             || native_oauth::needs_refresh(session.login.expires_at, native_oauth::unix_now())
         {
@@ -241,50 +285,19 @@ impl Gateway {
             }
             other => other?,
         };
-        let login = &session.login;
-        let url = websocket_url(&login.api_base())?;
-        let request = if login.relay.is_empty() {
-            websocket_request(&url, &ticket)?
-        } else {
-            relay_websocket_request(&url, &ticket, &login.server_url)?
-        };
-        let hidden = vec![
-            ticket.clone(),
-            login.password.clone(),
-            login.access_token.clone(),
-            login.refresh_token.clone(),
-        ];
-        let (stream, response) =
-            tokio_tungstenite::connect_async(request)
-                .await
-                .map_err(|error| {
-                    let refs = secret_refs(&hidden);
-                    let relayed = match &error {
-                        tokio_tungstenite::tungstenite::Error::Http(answer)
-                            if !login.relay.is_empty() =>
-                        {
-                            relay_socket_failure(answer.status().as_u16())
-                        }
-                        _ => None,
-                    };
-                    relayed
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("network|{}", redact(&error.to_string(), &refs)))
-                })?;
-        let selected = response
-            .headers()
-            .get("sec-websocket-protocol")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        // The relay accepts with whatever the other gateway chose; a gateway
-        // that admits a query ticket may choose none.
-        let relayed_plain = !login.relay.is_empty() && selected.is_empty();
-        if selected != GATEWAY_PROTOCOL && !relayed_plain {
-            let message = "protocol|server did not select hermes-gateway-v1";
-            return Err(message.into());
-        }
+        session.upgrade(ticket).await
+    }
 
-        Ok((session, stream, hidden))
+    async fn dial_session(&self, generation: u64) -> Result<Session, String> {
+        let dir = self.secrets_dir.clone();
+        let (connection, mut login) =
+            tokio::task::spawn_blocking(move || crate::connections::active_login(&dir))
+                .await
+                .map_err(|_| "locked|Could not read saved sign-in".to_string())??
+                .and_then(|(connection, login)| login.map(|login| (connection, login)))
+                .ok_or_else(|| "invalid_credentials|Sign in first".to_string())?;
+        login.relay = connection.route;
+        Session::new(generation, connection.id, login)
     }
 
     async fn pump(
@@ -380,8 +393,8 @@ impl Gateway {
         new_name: &str,
     ) -> Result<serde_json::Value, String> {
         let session = self.signed_in().await?;
-        let Session { client, login, .. } = &session;
-        let response = patch_profile(client, login, name, new_name).await?;
+        let client = &session.client;
+        let response = patch_profile(client, &session.login, name, new_name).await?;
         let response = self
             .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
@@ -461,8 +474,8 @@ impl Gateway {
     pub async fn list_cron(&self, profile: &str) -> Result<serde_json::Value, String> {
         refuse_profile(profile)?;
         let session = self.signed_in().await?;
-        let Session { client, login, .. } = &session;
-        let response = get_cron(client, login, profile).await?;
+        let client = &session.client;
+        let response = get_cron(client, &session.login, profile).await?;
         let response = self
             .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
@@ -481,8 +494,8 @@ impl Gateway {
     ) -> Result<serde_json::Value, String> {
         let (verb, path) = allowed_api_path(method, path)?;
         let session = self.signed_in().await?;
-        let Session { client, login, .. } = &session;
-        let response = send_api(client, login, verb.clone(), &path, body.clone()).await?;
+        let client = &session.client;
+        let response = send_api(client, &session.login, verb.clone(), &path, body.clone()).await?;
         let response = self
             .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
@@ -646,8 +659,8 @@ impl Gateway {
             return Err("too_large|File is too large; cap is 16 MiB".into());
         }
         let session = self.signed_in().await?;
-        let Session { client, login, .. } = &session;
-        let response = post_file(client, login, profile, name, bytes).await?;
+        let client = &session.client;
+        let response = post_file(client, &session.login, profile, name, bytes).await?;
         let response = self
             .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
@@ -669,8 +682,8 @@ impl Gateway {
             return Err("too_large|Image is too large; cap is 25 MB".into());
         }
         let session = self.signed_in().await?;
-        let Session { client, login, .. } = &session;
-        let response = post_image(client, login, profile, filename, data_url).await?;
+        let client = &session.client;
+        let response = post_image(client, &session.login, profile, filename, data_url).await?;
         let response = self
             .retry_unauthorized(&session, response, |fresh| {
                 let client = client.clone();
@@ -703,40 +716,56 @@ impl Gateway {
     }
 
     async fn authenticate(&self, session: &Session) -> Result<Login, String> {
-        if session.login.is_oauth() {
-            self.refresh_stored(session).await
-        } else {
+        if !session.login.is_oauth() {
             login_password(&session.client, &session.login).await?;
-            Ok(session.login.clone())
+            return Ok(session.login.clone());
         }
+        // 换链不换凭据，拨号和 HTTP 401 在同一把锁内消费刷新令牌。
+        let _guard = self.reauth.lock().await;
+        let mut saved = self.saved_login(session)?;
+        if session.matches(&saved) {
+            return self.refresh_stored(session).await;
+        }
+        if !saved.has_session() {
+            return Err("unauthorized|Sign in first".into());
+        }
+        saved.relay.clone_from(&session.login.relay);
+        Ok(saved)
+    }
+
+    fn saved_login(&self, session: &Session) -> Result<Login, String> {
+        secrets::load(&self.secrets_dir, Slot::Connection(&session.connection))?
+            .ok_or_else(|| CANCELLED.to_string())
+    }
+
+    async fn current_login(&self, session: &Session) -> Result<Login, String> {
+        let current = self.signed_in().await?;
+        if current.generation != session.generation {
+            return Err(CANCELLED.into());
+        }
+        Ok(current.login)
     }
 
     async fn reauthenticate(&self, rejected: &Session) -> Result<Login, String> {
-        // 同一代的并发 401 共享一次刷新，不占用连接状态锁。
-        let _guard = rejected.reauth.lock().await;
-        let current = self.signed_in().await?;
-        if current.generation != rejected.generation {
-            return Err(CANCELLED.into());
+        // 旧请求只能用本代的刷新结果重试，不能带上同一槽位的另一次登录。
+        let _guard = self.reauth.lock().await;
+        let current = self.current_login(rejected).await?;
+        if !rejected.matches(&current) {
+            return Ok(current);
         }
-        if current.login.is_oauth() && current.login.access_token != rejected.login.access_token {
-            return Ok(current.login);
+        if current.is_oauth() {
+            self.refresh_stored(rejected).await?;
+        } else {
+            login_password(&rejected.client, &current).await?;
         }
-        let fresh = self.authenticate(&current).await?;
-        if self.signed_in().await?.generation != current.generation {
-            return Err(CANCELLED.into());
-        }
-        Ok(fresh)
+        self.current_login(rejected).await
     }
 
     async fn store_refreshed(&self, session: &Session, next: &Login) -> Result<(), String> {
         // 切换后仍归原槽位。注销或重新登录已经改变该槽位时，不能复活旧凭据。
         let mut state = self.state.lock().await;
         let slot = Slot::Connection(&session.connection);
-        let stored =
-            secrets::load(&self.secrets_dir, slot)?.ok_or_else(|| CANCELLED.to_string())?;
-        if stored.refresh_token != session.login.refresh_token
-            || stored.access_token != session.login.access_token
-        {
+        if !session.matches(&self.saved_login(session)?) {
             return Err(CANCELLED.into());
         }
         secrets::save(&self.secrets_dir, slot, next)?;
@@ -1415,6 +1444,10 @@ mod tests {
             ..Login::default()
         };
         crate::connections::remember(&gateway.secrets_dir, &login).unwrap();
+        connect_peer(gateway, id, &listener).await
+    }
+
+    async fn connect_peer(gateway: &Gateway, id: Option<&str>, listener: &TcpListener) -> Attempt {
         let gateway = gateway.clone();
         let id = id.map(str::to_owned);
         let (tx, events) = mpsc::unbounded_channel();
@@ -1433,19 +1466,21 @@ mod tests {
         let (mut ticket, _) = listener.accept().await.unwrap();
         let headers = read_headers(&mut ticket).await;
         assert!(headers.starts_with("POST /api/auth/ws-ticket "));
-        let body = r#"{"ticket":"fixture"}"#;
-        ticket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+        respond(&mut ticket, "200 OK", r#"{"ticket":"fixture"}"#).await;
         let (peer, _) = listener.accept().await.unwrap();
         Attempt { dial, peer, events }
+    }
+
+    async fn respond(peer: &mut TcpStream, status: &str, body: &str) {
+        peer.write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
     }
 
     async fn upgrade(
@@ -1643,6 +1678,78 @@ mod tests {
             .unwrap()
             .starts_with("unauthorized|"));
         assert_eq!(relay_socket_failure(500), None);
+    }
+
+    #[tokio::test]
+    async fn redial_shares_the_refresh_already_consumed_by_an_http_401() {
+        let sandbox = crate::connections::tests::sandbox("gateway-redial-refresh");
+        let gateway = Gateway::new(Arc::new(DebugLog::open(&sandbox.dir)), sandbox.dir.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let login = Login {
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            auth: "oauth".into(),
+            access_token: "old".into(),
+            refresh_token: "once".into(),
+            ..Login::default()
+        };
+        let slot = crate::connections::remember(&sandbox.dir, &login).unwrap();
+        let old = Session::new(0, slot.clone(), login).unwrap();
+        gateway.state.lock().await.session = Some(old.clone());
+        timeout(Duration::from_secs(5), async {
+            let (mut refresh, http) = start_refresh(&gateway, &listener).await;
+            let connect = connect_peer(&gateway, Some("next"), &listener);
+            tokio::pin!(connect);
+            // 同一槽位的上次刷新尚未返回，新拨号不能再消费一次。
+            assert!(timeout(Duration::from_millis(200), &mut connect)
+                .await
+                .is_err());
+            let body = serde_json::json!({
+                "access_token": "new",
+                "refresh_token": "rotated",
+                "expires_at": native_oauth::unix_now() + 3600
+            });
+            respond(&mut refresh, "200 OK", &body.to_string()).await;
+            let (_peer, _events) = upgrade(connect.await).await;
+            assert!(http.await.unwrap().is_err());
+            assert!(gateway
+                .store_refreshed(&old, &Login::default())
+                .await
+                .is_err());
+            assert_eq!(gateway.signed_in().await.unwrap().login.access_token, "new");
+            let stored = secrets::load(&sandbox.dir, Slot::Connection(&slot))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.refresh_token, "rotated");
+
+            let (mut late, http) = start_refresh(&gateway, &listener).await;
+            gateway.logout().await.unwrap();
+            respond(&mut late, "200 OK", &body.to_string()).await;
+            assert!(http.await.unwrap().is_err());
+            assert!(secrets::load(&sandbox.dir, Slot::Connection(&slot))
+                .unwrap()
+                .is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn start_refresh(
+        gateway: &Gateway,
+        listener: &TcpListener,
+    ) -> (TcpStream, JoinHandle<Result<serde_json::Value, String>>) {
+        let http = gateway.clone();
+        let request =
+            tokio::spawn(async move { http.http_json("GET", "/api/model/options", None).await });
+        let (mut api, _) = listener.accept().await.unwrap();
+        assert!(read_headers(&mut api)
+            .await
+            .starts_with("GET /api/model/options "));
+        respond(&mut api, "401 Unauthorized", "{}").await;
+        let (mut refresh, _) = listener.accept().await.unwrap();
+        assert!(read_headers(&mut refresh)
+            .await
+            .starts_with("POST /auth/native/refresh "));
+        (refresh, request)
     }
 
     #[tokio::test]
@@ -1871,24 +1978,24 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn native_client_reaches_gateway_ready_without_origin() {
-        let port = 18787;
+    async fn mock_gateway(port: u16, client: &reqwest::Client) -> (KillOnDrop, String) {
+        // 隔离工作树中的 mock 是软链，Node 的入口参数须与模块的真实路径一致。
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let entry = root
+            .join("mock/gateway.mjs")
+            .canonicalize()
+            .expect("mock entry");
         let child = std::process::Command::new("node")
-            .arg("mock/gateway.mjs")
+            .arg(entry)
             .env("PORT", port.to_string())
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .current_dir(root)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("node mock");
-        let _guard = KillOnDrop(child);
+        let guard = KillOnDrop(child);
         let base = format!("http://127.0.0.1:{port}");
         let health = format!("{base}/mock/health");
-        let client = reqwest::Client::builder()
-            .cookie_store(true)
-            .build()
-            .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if client
@@ -1906,6 +2013,17 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+
+        (guard, base)
+    }
+
+    #[tokio::test]
+    async fn native_client_reaches_gateway_ready_without_origin() {
+        let client = reqwest::Client::builder()
+            .cookie_store(true)
+            .build()
+            .unwrap();
+        let (_guard, base) = mock_gateway(18787, &client).await;
 
         let login = Login {
             server_url: base.clone(),
@@ -1962,36 +2080,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_oauth_mints_a_bearer_ticket_and_rotates_refresh() {
-        let port = 18788;
-        let child = std::process::Command::new("node")
-            .arg("mock/gateway.mjs")
-            .env("PORT", port.to_string())
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("node mock");
-        let _guard = KillOnDrop(child);
-        let base = format!("http://127.0.0.1:{port}");
-        let health = format!("{base}/mock/health");
-        let probe = reqwest::Client::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if probe
-                .get(&health)
-                .send()
-                .await
-                .ok()
-                .filter(|response| response.status().is_success())
-                .is_some()
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("mock did not start");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        let (_guard, base) = mock_gateway(18788, &reqwest::Client::new()).await;
 
         let session = native_oauth::sign_in(&base, |url| async move {
             let browser = reqwest::Client::builder()

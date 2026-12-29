@@ -261,41 +261,51 @@ fn debug_set(state: State<'_, AppState>, enabled: bool) -> Result<DebugStatus, S
     })
 }
 
-#[tauri::command]
-async fn gateway_connect(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    socket_id: Option<String>,
-) -> Result<(), String> {
-    // smoke 沿用无参命令和原事件名，应用监听仅接收本次拨号的事件。
-    let suffix = match socket_id.as_deref() {
+// smoke 沿用无参命令和原事件名，应用监听仅接收本次拨号的事件。
+fn gateway_events(socket_id: Option<&str>) -> Result<(String, String), String> {
+    let suffix = match socket_id {
         None => String::new(),
         Some(id) if id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') => {
             format!("/{id}")
         }
         Some(_) => return Err("invalid_connection|Invalid socket id".into()),
     };
-    let frames = format!("gateway://frame{suffix}");
-    let states = format!("gateway://state{suffix}");
+    Ok((
+        format!("gateway://frame{suffix}"),
+        format!("gateway://state{suffix}"),
+    ))
+}
+
+fn gateway_event(event: Event<'_>, names: &(String, String), emit: impl FnOnce(&str, &str)) {
+    match event {
+        Event::Frame(text) => emit(&names.0, text),
+        Event::State(status) => emit(&names.1, status),
+        Event::KeepAlive(on) => {
+            let result = if on {
+                keep_alive::start()
+            } else {
+                keep_alive::stop()
+            };
+            if let Err(error) = result {
+                eprintln!("hermes-bot keep-alive: {error}");
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn gateway_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    socket_id: Option<String>,
+) -> Result<(), String> {
+    let names = gateway_events(socket_id.as_deref())?;
     state
         .gateway
-        .connect(socket_id, move |event| match event {
-            Event::Frame(text) => {
-                let _ = app.emit(&frames, text);
-            }
-            Event::State(status) => {
-                let _ = app.emit(&states, status);
-            }
-            Event::KeepAlive(on) => {
-                let result = if on {
-                    keep_alive::start()
-                } else {
-                    keep_alive::stop()
-                };
-                if let Err(error) = result {
-                    eprintln!("hermes-bot keep-alive: {error}");
-                }
-            }
+        .connect(socket_id, move |event| {
+            gateway_event(event, &names, |name, payload| {
+                let _ = app.emit(name, payload);
+            });
         })
         .await
 }
@@ -694,6 +704,33 @@ fn install_crypto() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ipc_events_follow_the_socket_and_preserve_smoke_names() {
+        use super::{gateway_event, gateway_events, Event};
+        let id = "12345678-1234-1234-1234-123456789abc";
+        for invalid in ["short", &id.replace('-', "/")] {
+            assert!(gateway_events(Some(invalid)).is_err());
+        }
+        let names = gateway_events(Some(id)).unwrap();
+        let mut sent = Vec::new();
+        for event in [Event::Frame("data"), Event::State("open")] {
+            gateway_event(event, &names, |name, value| {
+                sent.push((name.to_owned(), value.to_owned()));
+            });
+        }
+        assert_eq!(
+            sent,
+            [
+                (format!("gateway://frame/{id}"), "data".into()),
+                (format!("gateway://state/{id}"), "open".into()),
+            ]
+        );
+        assert_eq!(
+            gateway_events(None).unwrap(),
+            ("gateway://frame".into(), "gateway://state".into())
+        );
+    }
+
     #[test]
     fn move_task_to_back_is_a_noop_off_android() {
         assert!(super::move_task_to_back().is_ok());
