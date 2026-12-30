@@ -1,5 +1,7 @@
 /** Hermes-native prompts, model picks, and composer dispatch. Pure and easy to test. */
 
+import type { ServerRequest } from "../protocol/frames";
+import { normalizeCardOrigin } from "../vault/vault";
 import { REASONING_EFFORTS } from "./session-policy";
 
 export const SERVER_REQUESTS = [
@@ -12,7 +14,14 @@ export const SERVER_REQUESTS = [
   "vault.code",
 ] as const;
 
-const VAULT_REQUESTS = ["vault.save_login", "vault.unlock_prompt", "vault.code"] as const;
+// 仅供客户端使用，禁止直接从网关接收这个方法。
+export const VAULT_ENTRY = "vault.entry";
+const VAULT_REQUESTS = [
+  "vault.save_login",
+  "vault.unlock_prompt",
+  "vault.code",
+  VAULT_ENTRY,
+] as const;
 
 export const APPROVAL_CHOICES = ["once", "session", "always", "deny"] as const;
 
@@ -38,6 +47,30 @@ export interface ModelOption {
 
 export function acceptsServerRequest(method: string): boolean {
   return (SERVER_REQUESTS as readonly string[]).includes(method);
+}
+
+export function nativeRequest(request: ServerRequest): ServerRequest | null {
+  const { method, params, replayed, id } = request;
+  if (acceptsServerRequest(method)) return request;
+  const { plugin, name, session_id, payload } = params;
+  if (
+    method !== "plugin.request" ||
+    replayed ||
+    plugin !== "xmuse-vault-cards" ||
+    name !== "card.add"
+  )
+    return null;
+  if (typeof session_id !== "string" || !session_id.trim()) return null;
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    !("origin" in payload) ||
+    Object.keys(payload).length !== 1
+  )
+    return null;
+  const { origin } = payload;
+  if (typeof origin !== "string" || (origin && normalizeCardOrigin(origin) !== origin)) return null;
+  return { id, method: VAULT_ENTRY, params: { session_id, origin } };
 }
 
 export function isVaultRequest(method: string): boolean {

@@ -1169,6 +1169,174 @@ describe("App against the mock gateway", () => {
     await click(get("send"));
   }
 
+  async function openVaultEntry() {
+    await demoSignIn();
+    await sendChat("NEEDS_XMUSE_VAULT");
+    await waitFor(() => !!find("vault-entry-add"), "the XMuse card in chat");
+    expect(find("needs-default")?.textContent).toBe("1");
+    expect(get("message-list").textContent).toContain("Waiting for your answer");
+    expect(get("message-list").textContent).toContain("https://gogogo.xxx.xxx");
+    expect(document.querySelector("[data-testid=vault-entry]")).toBeNull();
+    await click(get("vault-entry-add"));
+    expect(page("vault-entry").getAttribute("role")).toBe("dialog");
+    expect((page("vault-entry-site") as HTMLInputElement).readOnly).toBe(true);
+    await type(page("vault-entry-username"), "fixture-name");
+    await type(page("vault-entry-password"), "fixture-pass");
+    await type(page("vault-entry-key"), "fixture-key");
+  }
+
+  it("answers XMuse from normal chat once, without a follow-up, transcript or reply log", async () => {
+    const answer = vi.spyOn(HermesClient.prototype, "answer");
+    try {
+      await openVaultEntry();
+      const save = page("vault-entry-save");
+      await act(async () => {
+        save.click();
+        save.click();
+      });
+      expect(answer).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^srq-/), {
+        ok: true,
+        value: {
+          origin: "https://gogogo.xxx.xxx",
+          username: "fixture-name",
+          password: "fixture-pass",
+          token_key: "fixture-key",
+        },
+      });
+      await waitFor(() => get("send").getAttribute("aria-label") === "Send", "the end of the turn");
+      expect(find("vault-entry-add")).toBeNull();
+      expect(find("needs-default")).toBeNull();
+      expect(document.querySelector("[data-testid=vault-entry]")).toBeNull();
+      const replies = await fetch(`${ORIGIN}/mock/replies`).then((res) => res.json());
+      const history = JSON.stringify([
+        mock.state.calls,
+        mock.state.sessions,
+        replies,
+        localStorage,
+      ]);
+      expect(history + document.body.innerHTML).not.toContain("fixture-");
+      expect(mock.state.calls.filter((call) => call.method === "prompt.submit")).toHaveLength(1);
+      expect(mock.state.calls.some((call) => call.method === "request.answer")).toBe(false);
+    } finally {
+      answer.mockRestore();
+    }
+  });
+
+  it("declines an XMuse request for a session outside the current conversation", async () => {
+    const attach = vi.spyOn(HermesClient.prototype, "onServerRequest");
+    const decline = vi.spyOn(HermesClient.prototype, "decline");
+    try {
+      await demoSignIn();
+      const client = attach.mock.contexts[0];
+      if (!(client instanceof HermesClient)) throw new Error("missing chat client");
+      await act(async () => {
+        await client.submitPrompt({ session_id: "s-welcome", text: "NEEDS_XMUSE_VAULT" });
+      });
+      await waitFor(
+        () => decline.mock.calls.length > 0 || !!find("vault-entry-add"),
+        "the request",
+      );
+      expect(find("vault-entry-add")).toBeNull();
+      expect(decline).toHaveBeenCalledExactlyOnceWith("srq-1", "plugin.request");
+    } finally {
+      attach.mockRestore();
+      decline.mockRestore();
+    }
+  });
+
+  it("keeps the one-time card when opening its sidebar reminder and masks a send failure", async () => {
+    await demoSignIn();
+    await sendChat("NEEDS_XMUSE_VAULT");
+    await waitFor(() => !!find("vault-entry-add"), "the XMuse card");
+    await click(get("pending-srq-1"));
+    await click(get("vault-entry-add"));
+    await type(page("vault-entry-username"), "fixture-name");
+    await type(page("vault-entry-password"), "fixture-pass");
+    const answer = vi.spyOn(HermesClient.prototype, "answer").mockImplementationOnce(() => {
+      throw new Error("fixture-pass");
+    });
+    try {
+      await click(page("vault-entry-save"));
+      expect(answer).toHaveBeenCalledOnce();
+      expect(text()).toContain("Could not submit the credential form");
+      expect(document.body.innerHTML).not.toContain("fixture-pass");
+      expect(find("vault-entry-add")).toBeNull();
+    } finally {
+      answer.mockRestore();
+    }
+  });
+
+  it.each(["history", "new", "timeout", "disconnect"])(
+    "retires the XMuse form and clears inputs on %s",
+    async (end) => {
+      const answer = vi.spyOn(HermesClient.prototype, "answer");
+      try {
+        await openVaultEntry();
+        const old = page("vault-entry-password") as HTMLInputElement;
+        const start = mock.state.calls.length;
+        if (end === "history") await openNotebookFiles();
+        if (end === "new") {
+          await click(get("history-new"));
+          await waitFor(() => !!find("history-back"), "new conversation");
+        }
+        if (end === "timeout") {
+          await act(async () => {
+            await fetch(`${ORIGIN}/mock/inject`, {
+              method: "POST",
+              body: JSON.stringify({
+                session_id: "s-bot-default",
+                type: "request.cancel",
+                payload: { id: "srq-1", method: "plugin.request", reason: "timeout" },
+              }),
+            });
+          });
+          await waitFor(() => !old.isConnected, "the withdrawn form");
+        }
+        if (end === "disconnect") {
+          await act(async () => {
+            await fetch(`${ORIGIN}/mock/hold`, { method: "POST" });
+            await fetch(`${ORIGIN}/mock/drop`, { method: "POST" });
+          });
+          await waitFor(
+            () =>
+              mock.state.calls.slice(start).some((call) => call.method === "session.events.since"),
+            "held replay",
+          );
+        }
+        expect(old.isConnected).toBe(false);
+        expect(old.value).toBe("");
+        expect(find("needs-default")).toBeNull();
+        expect(find("vault-entry-add")).toBeNull();
+        if (end === "history" || end === "new") {
+          expect(answer).toHaveBeenCalledExactlyOnceWith("srq-1", { ok: true, value: null });
+          await click(get("history-back"));
+          await waitFor(
+            () =>
+              !(get("composer") as HTMLTextAreaElement).disabled &&
+              !!find("message-list")?.textContent?.includes("NEEDS_XMUSE_VAULT"),
+            "the original conversation",
+          );
+        } else {
+          expect(answer).not.toHaveBeenCalled();
+        }
+        if (end === "disconnect") {
+          await act(async () => {
+            await fetch(`${ORIGIN}/mock/release`, { method: "POST" });
+          });
+          await waitFor(
+            () =>
+              mock.state.calls.slice(start).some((call) => call.method === "groups.capabilities"),
+            "the restored conversation",
+          );
+        }
+        expect(find("vault-entry-add")).toBeNull();
+        expect(document.querySelector("[data-testid=vault-entry]")).toBeNull();
+      } finally {
+        answer.mockRestore();
+      }
+    },
+  );
+
   it("answers a vault login and a secret in secure windows", async () => {
     await demoSignIn();
     await sendChat("NEEDS_VAULT_SAVE");

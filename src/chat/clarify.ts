@@ -1,6 +1,7 @@
 /** Clarify cards and the JSON-RPC replies a server request must get. */
 
 import type { ServerRequest } from "../protocol/frames";
+import { VAULT_ENTRY } from "./native";
 
 export type PromptStatus = "open" | "answered" | "expired";
 
@@ -119,11 +120,11 @@ export function upsertPrompt(list: ShownPrompt[], request: ServerRequest): Shown
 }
 
 export function expirePrompt(list: ShownPrompt[], id: string | number): ShownPrompt[] {
-  return list.map((prompt) =>
-    String(prompt.request.id) === String(id) && prompt.status === "open"
-      ? { ...prompt, status: "expired" }
-      : prompt,
-  );
+  return list.flatMap((prompt) => {
+    if (String(prompt.request.id) !== String(id) || prompt.status !== "open") return [prompt];
+    if (prompt.request.method === VAULT_ENTRY) return [];
+    return [{ ...prompt, status: "expired" as const }];
+  });
 }
 
 export function settlePrompt(

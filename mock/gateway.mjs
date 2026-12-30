@@ -2617,17 +2617,19 @@ function acceptSocket(ws, state) {
     if (frame && frame.id != null && answers.has(String(frame.id))) {
       const pending = answers.get(String(frame.id));
       answers.delete(String(frame.id));
-      state.replies.push({
-        id: frame.id,
-        result: frame.result ?? null,
-        error: frame.error ?? null,
-      });
-      pending(frame.result ?? { error: frame.error });
+      if (pending.method !== "plugin.request") {
+        state.replies.push({
+          id: frame.id,
+          result: frame.result ?? null,
+          error: frame.error ?? null,
+        });
+      }
+      pending.resolve(frame.result ?? { error: frame.error });
     }
   });
   ws.on("close", () => {
     state.sockets.delete(ws);
-    for (const pending of answers.values()) pending({ choice: "deny", closed: true });
+    for (const pending of answers.values()) pending.resolve({ choice: "deny", closed: true });
     answers.clear();
   });
 }
@@ -2722,8 +2724,9 @@ function ask(ws, state, answers, method, params) {
   const id = `srq-${++state.requestCounter}`;
   const entry = { id, method, params };
   return new Promise((resolve) => {
-    answers.set(id, resolve);
+    answers.set(id, { resolve, method });
     ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    if (method === "plugin.request") return;
     const profile = typeof params.profile === "string" ? params.profile : "default";
     const row = findSession(state, profile, String(params.session_id ?? ""));
     if (row) row.openRequest = entry;
@@ -3601,6 +3604,7 @@ async function handleRpc(ws, frame, state, answers) {
         "vault.save_login",
         "vault.unlock_prompt",
         "vault.code",
+        "plugin.request",
       ],
     });
     return;
@@ -4075,6 +4079,19 @@ async function runTurn(ws, state, answers, row, text) {
   noteSessionsChanged(state, profileOf(state, row));
   emit(state, row, "message.start", {});
   if (cancel.cancelled) return finishInterrupted(state, row);
+
+  if (text.includes("NEEDS_XMUSE_VAULT")) {
+    await ask(ws, state, answers, "plugin.request", {
+      session_id: row.id,
+      plugin: "xmuse-vault-cards",
+      name: "card.add",
+      payload: { origin: "https://gogogo.xxx.xxx" },
+    });
+    emit(state, row, "message.complete", { text: "", status: "complete" });
+    row.running = false;
+    row.cancel = null;
+    return;
+  }
 
   if (text.includes("NEEDS_CANCEL")) {
     const requestId = `cancel-${row.seq + 1}`;

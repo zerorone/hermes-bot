@@ -1,5 +1,5 @@
 import { unsupportedRequestError } from "../chat/clarify";
-import { acceptsServerRequest } from "../chat/native";
+import { nativeRequest } from "../chat/native";
 import { classifyFrame, decodeFrames, encodeFrame, RpcError } from "./frames";
 import type { GatewayEvent, ServerRequest } from "./frames";
 import type { FrameSocket } from "./socket";
@@ -313,7 +313,7 @@ export class HermesClient {
       if (decoded.kind === "event") this.dispatchEvent(decoded.event);
       else if (decoded.kind === "response")
         this.settle(decoded.response.id, decoded.response.result, decoded.response.error);
-      else if (decoded.kind === "request") this.deliverRequest(decoded.request);
+      else if (decoded.kind === "request") this.deliver(decoded.request);
     }
   }
 
@@ -349,14 +349,6 @@ export class HermesClient {
     this.emit(event);
   }
 
-  private deliverRequest(request: ServerRequest): void {
-    if (!acceptsServerRequest(request.method)) {
-      this.decline(request.id, request.method);
-      return;
-    }
-    this.deliver(request);
-  }
-
   private deliverOpenRequests(entries: unknown[]): void {
     for (const entry of entries) {
       if (!entry || typeof entry !== "object") continue;
@@ -377,9 +369,13 @@ export class HermesClient {
   private deliver(request: ServerRequest): void {
     const key = String(request.id);
     if (this.deliveredRequests.has(key)) return;
-    if (!acceptsServerRequest(request.method)) return;
+    const accepted = nativeRequest(request);
+    if (!accepted) {
+      if (!request.replayed) this.decline(request.id, request.method);
+      return;
+    }
     this.deliveredRequests.add(key);
-    for (const handler of this.requestHandlers) handler(request);
+    for (const handler of this.requestHandlers) handler(accepted);
   }
 
   private settle(

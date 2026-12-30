@@ -510,21 +510,79 @@
   border-radius: var(--r-md);
   padding: 8px 10px;
 }
-.prompt .choice.on {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+.vault-card,
+.clarify-card {
+  background: var(--bg-2);
+  border-radius: var(--r-xl);
+  overflow-wrap: anywhere;
 }
-.prompt .choice i {
-  width: 12px;
-  height: 12px;
-  border: 1px solid var(--text-faint);
-  border-radius: var(--r-xs);
-  display: inline-block;
-  margin-right: 6px;
+.vault-card {
+  width: min(100%, 340px);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 14px 12px;
+  padding: 16px;
 }
-.prompt .choice.on i {
-  background: var(--accent);
-  border-color: var(--accent);
+.vault-card > svg,
+.vault-entry h2 svg {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  stroke-width: 1.6;
+}
+.vault-card > button.quiet,
+.vault-entry .choices button.quiet {
+  grid-column: 1 / -1;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--border);
+  min-height: 44px;
+  font-weight: 600;
+}
+.clarify-card fieldset {
+  min-inline-size: 0;
+}
+.clarify-card .prompt-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.clarify-card .choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+  background: transparent;
+  border: 1px dashed var(--text-faint);
+  color: var(--text-muted);
+  text-align: start;
+}
+.clarify-card .choice:disabled {
+  opacity: 1;
+}
+.clarify-card .choice[aria-pressed="true"] {
+  background: var(--bg);
+  border: 1px solid var(--text);
+  color: var(--text);
+}
+.clarify-card .choice svg {
+  flex: none;
+  border-radius: 50%;
+  padding: 3px;
+  background: var(--inverse);
+  color: var(--on-inverse);
+  stroke-width: 3;
+}
+@media (hover: hover) {
+  .vault-card > button.quiet:hover,
+  .vault-entry .choices button.quiet:hover {
+    background: var(--border-strong);
+  }
+  .clarify-card .choice:enabled:hover {
+    background: var(--bg);
+    color: var(--text);
+  }
 }
 /* An older conversation is open. The header already names it, so this row only
    offers the way back, in neutral colours: it is not a warning. */

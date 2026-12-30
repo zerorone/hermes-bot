@@ -3,9 +3,9 @@
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ShownPrompt } from "../chat/clarify";
-import { translate, type MessageKey } from "../i18n";
+import { translate, type Locale, type MessageKey } from "../i18n";
 import { PromptCard } from "./prompt-card";
 import { resetOverlayState } from "./overlays";
 
@@ -17,7 +17,7 @@ function shown(method: string, params: Record<string, unknown> = {}): ShownPromp
   return { request: { id: "req-1", method, params }, status: "open", locked: {} };
 }
 
-function tOf(locale: "en" | "pt-BR") {
+function tOf(locale: Locale) {
   return (key: MessageKey) => translate(locale, key);
 }
 
@@ -50,9 +50,11 @@ function buttonNamed(label: string): HTMLButtonElement {
 describe("secure prompt windows", () => {
   let host: HTMLDivElement;
   let root: Root;
+  const lock = vi.fn();
 
   beforeEach(() => {
     answers.length = 0;
+    lock.mockClear();
     resetOverlayState();
     host = document.createElement("div");
     document.body.append(host);
@@ -66,7 +68,7 @@ describe("secure prompt windows", () => {
     resetOverlayState();
   });
 
-  async function render(prompt: ShownPrompt, locale: "en" | "pt-BR" = "en") {
+  async function render(prompt: ShownPrompt, locale: Locale = "en") {
     // A fresh mount: the window answers once, and the ref must not carry over.
     await act(async () => {
       root.render(null);
@@ -76,6 +78,7 @@ describe("secure prompt windows", () => {
         <PromptCard
           t={tOf(locale)}
           prompt={prompt}
+          onLock={lock}
           onAnswer={(_id, result) => {
             answers.push(result);
           }}
@@ -83,6 +86,132 @@ describe("secure prompt windows", () => {
       );
     });
   }
+
+  function vaultEntry(origin = "") {
+    return shown("vault.entry", { session_id: "s1", origin });
+  }
+
+  it("keeps multi-select editable until submit and shows every choice after answering", async () => {
+    const prompt = shown("clarify", {
+      questions: [{ qid: "q", question: "Which?", choices: ["A", "B", "C"], multi_select: true }],
+    });
+    await render(prompt);
+    await click(buttonNamed("A"));
+    await click(buttonNamed("B"));
+    await click(buttonNamed("A"));
+    await click(buttonNamed("C"));
+    expect(lock).not.toHaveBeenCalled();
+    expect(answers).toHaveLength(0);
+    await click(buttonNamed("Submit"));
+    expect(answers).toEqual([{ answers: { q: "B, C" }, outcome: "submitted" }]);
+    await render({ ...prompt, status: "answered", locked: { q: "B, C" } });
+    const choices = ["A", "B", "C"].map(buttonNamed);
+    expect(choices.map((button) => button.getAttribute("aria-pressed"))).toEqual([
+      "false",
+      "true",
+      "true",
+    ]);
+    expect(choices.every((button) => button.matches(":disabled"))).toBe(true);
+    expect(choices[1].querySelector("svg")).not.toBeNull();
+  });
+
+  it("still locks a single choice, keeps free answers and expires without submitting", async () => {
+    const prompt = shown("clarify", {
+      questions: [{ qid: "q", question: "Which?", choices: ["One", "Two"] }],
+    });
+    await render(prompt);
+    await click(buttonNamed("One"));
+    expect(lock).toHaveBeenCalledExactlyOnceWith("req-1", "q", "One");
+    expect(answers).toEqual([{ answers: { q: "One" }, outcome: "submitted" }]);
+    await render({ ...prompt, status: "answered", locked: { q: "Three" } });
+    expect(host.textContent).toContain("Three");
+    expect(buttonNamed("Two").getAttribute("aria-pressed")).toBe("false");
+    await render({ ...prompt, status: "expired" });
+    expect(host.textContent).toContain("This question expired");
+    expect(host.querySelector("button[type=submit]")).toBeNull();
+  });
+
+  it("keeps the two secrets independently masked and requires a valid site and consent", async () => {
+    await render(vaultEntry(), "zh-CN");
+    expect(host.textContent).toContain("安全存储");
+    await click(buttonNamed("添加"));
+    expect(document.querySelector("h2")?.textContent).toBe("安全凭证存储库");
+    const save = buttonNamed("保存");
+    const site = field("vault-entry-site");
+    const username = field("vault-entry-username");
+    const password = field("vault-entry-password");
+    const key = field("vault-entry-key");
+    const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    expect(consent.checked).toBe(true);
+    for (const input of [site, username, password, key]) expect(input.placeholder).toBeTruthy();
+    expect(site.readOnly).toBe(false);
+    expect([password.type, key.type]).toEqual(["password", "password"]);
+    const eye = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    await click(eye("显示密码"));
+    expect([password.type, key.type]).toEqual(["text", "password"]);
+    await click(eye("显示APIKEY"));
+    await click(eye("隐藏密码"));
+    expect([password.type, key.type]).toEqual(["password", "text"]);
+    await type(site, "GoGo.xxx.xxx:8443/login");
+    expect(document.body.textContent).toContain("https://gogo.xxx.xxx:8443");
+    await type(username, " fixture-user ");
+    expect(save.disabled).toBe(true);
+    await type(password, "   ");
+    expect(save.disabled).toBe(true);
+    await type(password, " fixture-pass ");
+    await type(key, "   ");
+    expect(save.disabled).toBe(false);
+    await type(username, "   ");
+    expect(save.disabled).toBe(true);
+    await type(username, " fixture-user ");
+    await type(site, "*.xxx.xxx");
+    expect(save.disabled).toBe(true);
+    await type(site, "GoGo.xxx.xxx:8443/login");
+    await click(consent);
+    expect(save.disabled).toBe(true);
+    await act(async () => {
+      save.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(answers).toEqual([]);
+    expect(document.body.innerHTML).not.toContain("fixture-");
+    await click(consent);
+    await click(save);
+    expect(answers).toEqual([
+      {
+        ok: true,
+        value: {
+          origin: "https://gogo.xxx.xxx:8443",
+          username: "fixture-user",
+          password: " fixture-pass ",
+        },
+      },
+    ]);
+  });
+
+  it.each(["Cancel", "Close", "Escape"])(
+    "discards both inputs on %s and answers null once",
+    async (action) => {
+      await render(vaultEntry("https://gogogo.xxx.xxx"));
+      await click(buttonNamed("Add"));
+      const password = field("vault-entry-password");
+      const key = field("vault-entry-key");
+      await type(password, "fixture-password");
+      await type(key, "fixture-key");
+      if (action === "Escape") {
+        await act(async () => {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        });
+      } else {
+        await click(
+          action === "Close" ? document.querySelector(".modal-close")! : buttonNamed("Cancel"),
+        );
+      }
+      expect(answers).toEqual([{ ok: true, value: null }]);
+      expect(document.querySelector("[role=dialog]")).toBeNull();
+      expect([password.value, key.value]).toEqual(["", ""]);
+    },
+  );
 
   it("saves a login as identifier and password JSON, and a refusal is an empty value", async () => {
     await render(shown("vault.save_login", { origin: "http://127.0.0.1:9", site: "notes" }));

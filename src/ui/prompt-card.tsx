@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { clarifyCancel, clarifyQuestions, clarifySubmit, type ShownPrompt } from "../chat/clarify";
-import { approvalChoices, declinedValue, isVaultRequest } from "../chat/native";
+import { approvalChoices, declinedValue, isVaultRequest, VAULT_ENTRY } from "../chat/native";
 import type { MessageKey } from "../i18n";
+import { CheckIcon } from "./icons";
 import { SecurePrompt } from "./secure-prompt";
+import { VaultEntry } from "./vault-entry";
 
 export function PromptCard(props: {
   t: (key: MessageKey) => string;
@@ -21,6 +23,17 @@ export function PromptCard(props: {
     props.onAck?.(request.id);
   }, [props.onAck, props.prompt.status, request.id, request.method]);
 
+  if (request.method === VAULT_ENTRY) {
+    if (typeof params.origin !== "string" || props.prompt.status !== "open") return null;
+    return (
+      <VaultEntry
+        key={request.id}
+        t={props.t}
+        origin={params.origin}
+        onAnswer={(value) => props.onAnswer(request.id, { ok: true, value })}
+      />
+    );
+  }
   if (request.method === "secret" || isVaultRequest(request.method)) {
     return <SecurePrompt {...props} />;
   }
@@ -129,9 +142,10 @@ function ClarifyCard(props: {
         : [...current, label]
       : [label];
     setPicked((prev) => ({ ...prev, [qid]: next }));
-    const answer = multi ? next.join(", ") : label;
-    props.onLock?.(request.id, qid, answer);
-    if (!multi && questions.length === 1) {
+    // 最后一个问题一旦锁定，网关会直接结算整批。
+    if (multi) return;
+    props.onLock?.(request.id, qid, label);
+    if (questions.length === 1) {
       props.onAnswer(request.id, clarifySubmit({ [qid]: label }));
     }
   };
@@ -155,7 +169,7 @@ function ClarifyCard(props: {
   };
 
   return (
-    <article className="prompt" data-testid={testId}>
+    <article className="prompt clarify-card" data-testid={testId}>
       <h3>{props.t("clarify.title")}</h3>
       {props.prompt.status === "expired" ? (
         <p className="prompt-note">{props.t("clarify.expired")}</p>
@@ -171,48 +185,54 @@ function ClarifyCard(props: {
       >
         {questions.map((question) => {
           const frozen = closed || question.qid in locked;
-          const saved = locked[question.qid];
+          const saved = locked[question.qid] ?? "";
+          const values =
+            question.multi && !question.choices.includes(saved) ? saved.split(", ") : [saved];
+          const selected = frozen
+            ? values.every((value) => question.choices.includes(value))
+              ? values
+              : []
+            : (picked[question.qid] ?? []);
           return (
             <fieldset key={question.qid} disabled={frozen}>
               <legend>{question.question}</legend>
+              {question.multi && !frozen && <p className="hint">{props.t("clarify.multi")}</p>}
+              {question.choices.length > 0 && (
+                <div className="prompt-choices">
+                  {question.choices.map((choice) => {
+                    const on = selected.includes(choice);
+                    return (
+                      <button
+                        key={choice}
+                        type="button"
+                        className="quiet choice"
+                        aria-pressed={on}
+                        disabled={frozen}
+                        onClick={() => choose(question.qid, choice, question.multi)}
+                      >
+                        {choice}
+                        {on && <CheckIcon />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {frozen ? (
-                saved?.trim() ? (
+                selected.length ? null : saved.trim() ? (
                   <p>{saved}</p>
                 ) : (
                   <p className="prompt-note">{props.t("clarify.noAnswer")}</p>
                 )
               ) : (
-                <>
-                  {question.multi ? <p className="hint">{props.t("clarify.multi")}</p> : null}
-                  {question.choices.length > 0 ? (
-                    <div className="prompt-choices">
-                      {question.choices.map((choice) => {
-                        const on = (picked[question.qid] ?? []).includes(choice);
-                        return (
-                          <button
-                            key={choice}
-                            type="button"
-                            className={on ? "quiet choice on" : "quiet choice"}
-                            aria-pressed={on}
-                            onClick={() => choose(question.qid, choice, question.multi)}
-                          >
-                            {question.multi ? <i aria-hidden="true" /> : null}
-                            {choice}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                  <input
-                    type="text"
-                    value={other[question.qid] ?? ""}
-                    placeholder={props.t("clarify.other")}
-                    aria-label={props.t("clarify.other")}
-                    onChange={(event) =>
-                      setOther((prev) => ({ ...prev, [question.qid]: event.target.value }))
-                    }
-                  />
-                </>
+                <input
+                  type="text"
+                  value={other[question.qid] ?? ""}
+                  placeholder={props.t("clarify.other")}
+                  aria-label={props.t("clarify.other")}
+                  onChange={(event) =>
+                    setOther((prev) => ({ ...prev, [question.qid]: event.target.value }))
+                  }
+                />
               )}
             </fieldset>
           );

@@ -367,6 +367,63 @@ describe("gateway client", () => {
     close: vi.fn(),
   });
 
+  it("only dispatches a live XMuse card.add once and refuses other plugin requests", async () => {
+    const client = new HermesClient();
+    const socket = frameSocket();
+    const receive = vi.fn();
+    client.onServerRequest(receive);
+    const attaching = client.attach(socket);
+    const [{ onFrame }] = socket.subscribe.mock.calls[0]!;
+    const params = {
+      session_id: "s1",
+      plugin: "xmuse-vault-cards",
+      name: "card.add",
+      payload: { origin: "https://gogogo.xxx.xxx" },
+    };
+    const request = { jsonrpc: "2.0", id: "srq-1", method: "plugin.request", params };
+    const reply = (result: unknown) => (frame: string) =>
+      onFrame(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(frame).id, result }));
+    socket.send.mockImplementationOnce(reply({}));
+    onFrame(readyFrame);
+    await attaching;
+    const replay = { ...request, id: "srq-replay" };
+    socket.send.mockImplementationOnce(reply({ open_requests: [replay] }));
+    await client.request("session.resume", { session_id: "s1" });
+    expect(receive).not.toHaveBeenCalled();
+    socket.send.mockClear();
+    onFrame(JSON.stringify(request));
+    onFrame(JSON.stringify(request));
+    expect(receive).toHaveBeenCalledExactlyOnceWith({
+      id: "srq-1",
+      method: "vault.entry",
+      params: { session_id: "s1", origin: "https://gogogo.xxx.xxx" },
+    });
+    expect(socket.send).not.toHaveBeenCalled();
+    for (const [index, bad] of [
+      { plugin: "other" },
+      { name: "card.read" },
+      { session_id: "" },
+      { payload: {} },
+      { payload: { origin: 2 } },
+      { payload: { origin: "https://*.xxx.xxx" } },
+      { payload: { origin: "", password: "fixture" } },
+    ].entries()) {
+      const id = `bad-${index}`;
+      onFrame(JSON.stringify({ ...request, id, params: { ...params, ...bad } }));
+      expect(JSON.parse(socket.send.mock.calls[index]![0])).toMatchObject({
+        id,
+        error: { code: -32601 },
+      });
+    }
+    onFrame(JSON.stringify({ ...request, id: "forged", method: "vault.entry" }));
+    expect(JSON.parse(socket.send.mock.calls.at(-1)![0])).toMatchObject({
+      id: "forged",
+      error: { code: -32601 },
+    });
+    expect(receive).toHaveBeenCalledOnce();
+    client.close();
+  });
+
   it("keeps a ready replacement usable past both handshake deadlines", async () => {
     vi.useFakeTimers();
     const client = new HermesClient();

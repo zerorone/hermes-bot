@@ -261,6 +261,26 @@ export function MicIcon() {
   );
 }
 
+export function ShieldLockIcon() {
+  return (
+    <Glyph>
+      <path d="M12 2 3.5 5v6c0 5 3.2 8.5 8.5 11 5.3-2.5 8.5-6 8.5-11V5z" />
+      <rect x="9" y="10.5" width="6" height="5" rx="1" />
+      <path d="M10 10.5V9a2 2 0 0 1 4 0v1.5" />
+    </Glyph>
+  );
+}
+
+export function EyeIcon({ crossed }: { crossed: boolean }) {
+  return (
+    <Glyph>
+      <path d="M2 12q10-16 20 0-10 16-20 0Z" />
+      <circle cx="12" cy="12" r="3" />
+      {crossed && <path d="m3 3 18 18" />}
+    </Glyph>
+  );
+}
+
 export function CheckIcon() {
   return (
     <Glyph>

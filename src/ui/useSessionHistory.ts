@@ -223,12 +223,12 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
       if (!created.session_id)
         return openStoredSession({ id, title: label, botChat: false }, onCreated);
       // A failed create must leave an outstanding resume free to finish.
-      switchGen.current++;
+      invalidateSession();
       selectHistory(deps, { id: created.stored_session_id || id, title: label, botChat: false });
       installSession(id, created);
       onCreated();
     },
-    [installSession, openStoredSession, onCreated],
+    [installSession, invalidateSession, openStoredSession, onCreated],
   );
 
   return {

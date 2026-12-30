@@ -334,6 +334,81 @@ button.quiet.danger-text {
 .modal.secure-modal {
   z-index: 120;
 }
+.modal.vault-entry {
+  place-items: center;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+.modal.vault-entry > form.secure-form {
+  width: min(440px, 100%);
+  max-height: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  border-radius: 24px;
+  --modal-pad: clamp(16px, 4vw, 24px);
+  padding: var(--modal-pad);
+}
+.vault-entry h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--fs-h2);
+}
+.entry-fields {
+  padding-inline: 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+}
+.entry-field {
+  display: grid;
+  grid-template-columns: 4.8em minmax(0, 1fr) auto;
+  align-items: center;
+  min-height: 52px;
+}
+.entry-field + .entry-field {
+  border-top: 1px solid var(--border-strong);
+}
+.entry-field input {
+  min-width: 0;
+  border: 0;
+  padding-inline: 4px;
+  background: transparent;
+}
+.entry-field .ghost {
+  width: 40px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+}
+.vault-entry .check input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+.vault-entry .choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.vault-entry .choices button.quiet {
+  grid-column: auto;
+}
+.vault-entry .choices button.primary {
+  border: 0;
+  border-radius: var(--r-pill);
+  min-height: 44px;
+  background: #2563d8;
+  color: var(--on-accent);
+  font-weight: 600;
+}
+@media (hover: hover) {
+  .vault-entry .choices button.primary:enabled:hover {
+    background: #1d4eb1;
+  }
+}
 .secure-form .secure-site,
 .secure-form .secure-origin,
 .secure-form .secure-var,

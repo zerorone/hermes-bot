@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
-import { addWaiting, removeWaiting, type Waiting } from "../chat/attention";
+import { useChatPrompts } from "./useChatPrompts";
 import { openBotChat } from "../bots/bot-chat";
 import { listProfiles, sameProfileRows } from "../bots/create";
 import { readAvatarColors, type ColorBook } from "../bots/colors";
@@ -13,13 +13,12 @@ import {
 import { isTauri } from "../bridge/link";
 import {
   classifySlash,
-  declinedValue,
   followUp,
-  isVaultRequest,
   redactValue,
   rpcResult,
   sensitiveText,
   slashCommands,
+  VAULT_ENTRY,
   type SendMode,
   type SlashCommand,
 } from "../chat/native";
@@ -35,7 +34,6 @@ import {
 import { applyEvent, type TimelineItem } from "../chat/reduce";
 import {
   INDICATOR_GRACE_MS,
-  afterRequest,
   freshIndicator,
   nextIndicator,
   reduceIndicator,
@@ -43,8 +41,6 @@ import {
   type IndicatorHold,
 } from "../chat/indicator";
 import {
-  applyRequest,
-  clearRequest,
   emptyWork,
   errorActivity,
   expireStopped,
@@ -126,15 +122,7 @@ import {
   snapshotRunning,
   type SessionSnapshot,
 } from "../chat/session";
-import {
-  clarifyLockParams,
-  expirePrompt,
-  mergePrompts,
-  rememberPrompt,
-  settlePrompt,
-  upsertPrompt,
-  type ShownPrompt,
-} from "../chat/clarify";
+import { clarifyLockParams } from "../chat/clarify";
 import { botMark, changedSince, roomMark } from "../gateway-news";
 import { openEventStore, sessionListAffects } from "../chat/store";
 import { useConnection } from "./useConnection";
@@ -208,19 +196,13 @@ export function useChat() {
     document.documentElement.lang = locale;
   }, [locale]);
   const [actionError, setActionError] = useState("");
-  const invalidateSession = useCallback(() => {
-    releaseQueueRef.current = false;
-    sessionRef.current = null;
-    setSessionId(null);
-    return ++switchGen.current;
-  }, []);
   // The callbacks below are declared further down; the link calls them after this render.
   const link = useConnection({
     createClient: () => createClient(),
     afterAttach: (client) => afterAttach(client),
-    onLinkLost: invalidateSession,
+    onLinkLost: () => invalidateSession(false),
     onDial: () => setIndicator(freshIndicator()),
-    beforeLeave: () => declineOpenSecrets(),
+    beforeLeave: () => promptState.declineOpenSecrets(),
     onLogout: () => clearGatewayState(),
     prepareBoot: (cancelled) => prepareBoot(cancelled),
     noteAction: (method, error) => noteAction(method, error),
@@ -251,10 +233,6 @@ export function useChat() {
   const [roomEvents, setRoomEvents] = useState<RoomLogEvent[]>([]);
   const [items, setItems] = useState<TimelineItem[]>([]);
   const [historyPending, setHistoryPending] = useState(false);
-  const [prompts, setPrompts] = useState<ShownPrompt[]>([]);
-  const [waiting, setWaiting] = useState<Waiting[]>([]);
-  const settledRef = useRef<Map<string, ShownPrompt[]>>(new Map());
-  const promptsRef = useRef(prompts);
   const sendRef = useRef<
     (
       text: string,
@@ -267,7 +245,6 @@ export function useChat() {
   const pending = useSessionQueue(sessionRef, (text, onSubmit) =>
     sendRef.current(text, [], "send", onSubmit),
   );
-  promptsRef.current = prompts;
   const [streaming, setStreaming] = useState(false);
   const [working, setWorking] = useState<WorkingState>(emptyWorking);
   // A new page on the phone opens on the bots list. That page exists only after
@@ -286,6 +263,14 @@ export function useChat() {
   const [debugEnabled, setDebugEnabled] = useState(readDebugFlag);
   const [debugPath, setDebugPath] = useState("");
   const [indicator, setIndicator] = useState<IndicatorHold>(() => freshIndicator());
+  const promptState = useChatPrompts(clientRef, sessionRef, roomRef, setIndicator);
+  const invalidateSession = useCallback((connected = true) => {
+    promptState.dismissVaultEntries(connected);
+    releaseQueueRef.current = false;
+    sessionRef.current = null;
+    setSessionId(null);
+    return ++switchGen.current;
+  }, []);
   const live = indicator.activity;
   const lastPromptRef = useRef<{ generation: number; text: string } | null>(null);
   const [tasksOpen, setTasksOpenState] = useState(readSidePanelOpen);
@@ -856,7 +841,7 @@ export function useChat() {
       profileRef.current = name;
       setProfile(name);
       transcriptOwner.current = null;
-      setPrompts([]);
+      promptState.select();
       setStreaming(false);
       setIndicator(freshIndicator());
       setBoard((current) => ({ ...current, jobs: [], subagents: [], processes: [] }));
@@ -884,9 +869,7 @@ export function useChat() {
       )
         return;
       installSession(opened.sessionId, opened.snapshot);
-      setPrompts((current) =>
-        mergePrompts(current, settledRef.current.get(opened.sessionId) ?? []),
-      );
+      promptState.restore(opened.sessionId);
       transcriptOwner.current = name;
       setBotPreviews((current) => {
         const prev = current[name] ?? { text: "", sessionId: opened.sessionId, unread: false };
@@ -1041,19 +1024,7 @@ export function useChat() {
           ),
         );
       },
-      requestCancelled: (id) => {
-        setWaiting((current) => removeWaiting(current, id));
-        setPrompts((current) => {
-          const next = expirePrompt(current, id);
-          rememberPrompt(
-            settledRef.current,
-            sessionRef.current || roomRef.current || "",
-            next.find((prompt) => String(prompt.request.id) === String(id)),
-          );
-          return next;
-        });
-        setIndicator((state) => afterRequest(state, clearRequest(state.activity), Date.now()));
-      },
+      requestCancelled: (id) => promptState.finish(id),
       replayGap: (id) => {
         if (client !== clientRef.current) return;
         const owner = switchGen.current;
@@ -1086,17 +1057,7 @@ export function useChat() {
         setItems((current) => applyEvent(current, event));
       },
     });
-    client.onServerRequest((request) => {
-      setPrompts((current) => upsertPrompt(current, request));
-      setWaiting((current) => addWaiting(current, request, Date.now()));
-      setIndicator((state) =>
-        reduceIndicator(state, {
-          type: "working",
-          activity: applyRequest(state.activity, request.method, Date.now()),
-          now: Date.now(),
-        }),
-      );
-    });
+    client.onServerRequest((request) => promptState.receive(client, request));
     return client;
   }, [applySnapshot, loadPanel, loadRoomLog, refreshRoomList, refreshRoomPreviews]);
 
@@ -1226,6 +1187,9 @@ export function useChat() {
       const client = clientRef.current;
       if (!client) return;
       setDrawerOpen(false);
+      // 侧栏待办也走此入口，重开当前对话会撤销不可重放的登记请求。
+      if (name === profileRef.current && !selectedRef.current && promptState.hasVaultEntry())
+        return;
       try {
         await openProfileChat(client, name);
       } catch (error) {
@@ -1245,7 +1209,7 @@ export function useChat() {
       roomRef.current = id;
       setRoomId(id);
       roomCursorRef.current = 0;
-      setPrompts(settledRef.current.get(id) ?? []);
+      promptState.select(id);
       setStreaming(false);
       setIndicator(freshIndicator());
       const cached = roomCache.current.get(id);
@@ -1554,7 +1518,7 @@ export function useChat() {
   }, []);
 
   const lockClarify = useCallback((id: string | number, qid: string, answerText: string | null) => {
-    const prompt = promptsRef.current.find((item) => String(item.request.id) === String(id));
+    const prompt = promptState.find(id);
     const client = clientRef.current;
     if (!prompt || !client || prompt.request.method !== "clarify") return;
     const requestId =
@@ -1567,7 +1531,7 @@ export function useChat() {
   }, []);
 
   const ackPrompt = useCallback((id: string | number) => {
-    const prompt = promptsRef.current.find((item) => String(item.request.id) === String(id));
+    const prompt = promptState.find(id);
     const client = clientRef.current;
     if (!prompt || !client || prompt.request.method !== "approval") return;
     const sessionId =
@@ -1585,24 +1549,25 @@ export function useChat() {
 
   const answer = useCallback(
     (id: string | number, result: unknown) => {
-      const prompt = promptsRef.current.find((item) => String(item.request.id) === String(id));
-      const secret = sensitiveText(result);
-      clientRef.current?.answer(id, rpcResult(result));
-      setWaiting((current) => removeWaiting(current, id));
-      setIndicator((state) => afterRequest(state, clearRequest(state.activity), Date.now()));
-      setPrompts((current) => {
-        const next = settlePrompt(current, id, result);
-        rememberPrompt(
-          settledRef.current,
-          sessionRef.current || roomRef.current || "",
-          next.find((item) => String(item.request.id) === String(id)),
-        );
-        return next;
-      });
-      if (!prompt || !clientRef.current) return;
+      const prompt = promptState.find(id);
+      const client = clientRef.current;
+      if (!prompt || prompt.status !== "open" || !client) return;
+      if (prompt.request.method === VAULT_ENTRY) {
+        promptState.finish(id);
+        if (prompt.request.params.session_id !== sessionRef.current) return;
+        try {
+          client.answer(id, result);
+        } catch {
+          setActionError(translate(locale, "vault.entry.failed"));
+        }
+        return;
+      }
+      client.answer(id, rpcResult(result));
+      promptState.finish(id, result);
       const follow = followUp(prompt.request.method, prompt.request.params, result);
       if (!follow) return;
-      void clientRef.current.request(follow.method, follow.params).catch((error) => {
+      const secret = sensitiveText(result);
+      void client.request(follow.method, follow.params).catch((error) => {
         if (follow.quiet) {
           const message = error instanceof Error ? error.message : String(error);
           const cleaned = secret.reduce((line, piece) => redactValue(line, piece), message);
@@ -1615,22 +1580,8 @@ export function useChat() {
         noteAction(follow.method, error);
       });
     },
-    [noteAction],
+    [locale, noteAction],
   );
-
-  /** Decline an open vault or secret window so the gateway left behind is not kept waiting. */
-  const declineOpenSecrets = useCallback(() => {
-    for (const prompt of promptsRef.current) {
-      const method = prompt.request.method;
-      if (prompt.status === "open" && (isVaultRequest(method) || method === "secret")) {
-        try {
-          clientRef.current?.answer(prompt.request.id, rpcResult(declinedValue()));
-        } catch {
-          // The socket is going away anyway.
-        }
-      }
-    }
-  }, []);
 
   /** What the chat holds of the gateway, dropped on sign-out. */
   const clearGatewayState = useCallback(() => {
@@ -1638,7 +1589,7 @@ export function useChat() {
     clearSession();
     historyCache.current.clear();
     roomCache.current.clear();
-    settledRef.current.clear();
+    promptState.clear();
     fencesRef.current.clear();
     lastPromptRef.current = null;
     turnRef.current = idleTurn();
@@ -1654,8 +1605,6 @@ export function useChat() {
     setRooms([]);
     setItems([]);
     setRoomEvents([]);
-    setPrompts([]);
-    setWaiting([]);
     setBoard(emptyBoard());
     setOwnedSessions([]);
     setWorking(emptyWorking());
@@ -1806,8 +1755,8 @@ export function useChat() {
     roomEvents,
     items,
     historyPending,
-    prompts,
-    waiting,
+    prompts: promptState.prompts,
+    waiting: promptState.waiting,
     queue: sessionId ? pending.queue : [],
     editQueue: pending.editQueue,
     removeQueue: pending.removeQueue,

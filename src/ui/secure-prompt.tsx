@@ -53,9 +53,10 @@ export function SecurePrompt(props: {
   return null;
 }
 
-function SecureWindow(props: {
+export function SecureWindow(props: {
   testId: string;
-  title: string;
+  title: ReactNode;
+  className?: string;
   closeLabel: string;
   onClose: () => void;
   onSubmit: () => void;
@@ -66,7 +67,7 @@ function SecureWindow(props: {
   if (typeof document === "undefined") return null;
   return createPortal(
     <Modal
-      className="secure-modal"
+      className={props.className ? `secure-modal ${props.className}` : "secure-modal"}
       labelledBy={titleId}
       testId={props.testId}
       closeOnBackdrop={false}

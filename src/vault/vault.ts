@@ -170,6 +170,25 @@ export function normalizeOrigin(input: string): string {
   }
 }
 
+export function normalizeCardOrigin(input: string): string {
+  const raw = input.trim();
+  // URL 会修正空主机、多余斜杠和空用户名，登记前先排除这些歧义。
+  const address = /^(?:https?:\/\/)?(\[[a-f0-9:.]+\]|[\p{L}\p{N}.-]+)(?::\d+)?(?=[/?#]|$)/iu.exec(
+    raw,
+  );
+  if (!address) return "";
+  const origin = normalizeOrigin(raw);
+  if (!origin) return "";
+  const host = new URL(origin).hostname;
+  if (host === "localhost" || host.startsWith("[")) return origin;
+  if (/^[\d.]+$/.test(host)) return host === address[1] ? origin : "";
+  if (!host.includes(".") || host.length > 253) return "";
+  const valid = host
+    .split(".")
+    .every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  return valid ? origin : "";
+}
+
 export interface LoginForm {
   label: string;
   origin: string;

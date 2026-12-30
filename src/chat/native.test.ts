@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { redact } from "../debug";
+import { normalizeCardOrigin } from "../vault/vault";
 import {
   acceptsServerRequest,
   approvalChoices,
@@ -17,6 +18,32 @@ import {
 import { updateQueueText } from "./queue";
 
 describe("hermes native prompts", () => {
+  it("binds an XMuse login to the exact web origin and rejects ambiguous hosts", () => {
+    expect(normalizeCardOrigin(" GoGoGo.xxx.xxx:443/login?next=home ")).toBe(
+      "https://gogogo.xxx.xxx",
+    );
+    expect(normalizeCardOrigin("http://gogo.xxx.xxx:8080/app")).toBe("http://gogo.xxx.xxx:8080");
+    expect(normalizeCardOrigin("https://[::1]:443/index")).toBe("https://[::1]");
+    expect(normalizeCardOrigin("127.0.0.1:8080")).toBe("https://127.0.0.1:8080");
+    for (const invalid of [
+      "ftp://host.example",
+      "*.xxx.xxx",
+      "user:pw@host.example",
+      "https://@host.example",
+      "https:///host.example",
+      "https://bad..host",
+      "https://-bad.example",
+      "127.1",
+      "0x7f000001",
+      "0177.0.0.1",
+      "not-a-site",
+      "file:///tmp",
+      "https://",
+    ]) {
+      expect(normalizeCardOrigin(invalid), invalid).toBe("");
+    }
+  });
+
   it("accepts approval, clarify, sudo and secret, and always offers the four choices", () => {
     expect(acceptsServerRequest("approval")).toBe(true);
     expect(acceptsServerRequest("clarify")).toBe(true);
