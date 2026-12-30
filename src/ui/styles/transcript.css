@@ -517,17 +517,20 @@
   overflow-wrap: anywhere;
 }
 .vault-card {
-  width: min(100%, 340px);
+  width: min(100%, 312px);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 14px 12px;
-  padding: 16px;
+  gap: 12px;
+  padding: 14px;
 }
 .vault-card > svg,
 .vault-entry h2 svg {
-  width: 32px;
-  height: 32px;
+  width: 44px;
+  height: 44px;
+  padding: 9px;
+  border-radius: var(--r-md);
+  background: var(--border);
   flex: none;
   stroke-width: 1.6;
 }

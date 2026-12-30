@@ -1179,7 +1179,10 @@ describe("App against the mock gateway", () => {
     expect(document.querySelector("[data-testid=vault-entry]")).toBeNull();
     await click(get("vault-entry-add"));
     expect(page("vault-entry").getAttribute("role")).toBe("dialog");
-    expect((page("vault-entry-site") as HTMLInputElement).readOnly).toBe(true);
+    const site = page("vault-entry-site");
+    expect(site.tagName).toBe("OUTPUT");
+    expect(site.textContent).toBe("https://gogogo.xxx.xxx");
+    expect(page("vault-entry").textContent?.split(site.textContent!)).toHaveLength(2);
     await type(page("vault-entry-username"), "fixture-name");
     await type(page("vault-entry-password"), "fixture-pass");
     await type(page("vault-entry-key"), "fixture-key");

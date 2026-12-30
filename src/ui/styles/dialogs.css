@@ -349,31 +349,64 @@ button.quiet.danger-text {
 }
 .vault-entry h2 {
   display: flex;
+  flex-direction: column;
+  width: 100%;
   align-items: center;
+  text-align: center;
   gap: 10px;
   font-size: var(--fs-h2);
 }
+.vault-entry .modal-close {
+  position: absolute;
+  top: var(--modal-pad);
+  right: 0;
+  border-radius: 50%;
+  background: var(--bg-2);
+  font-size: var(--fs-xl);
+}
+@media (max-height: 520px) {
+  .modal.vault-entry form > .sheet-head {
+    position: relative;
+    top: auto;
+  }
+}
 .entry-fields {
-  padding-inline: 12px;
-  border-radius: var(--r-md);
+  padding-inline: 16px;
+  border-radius: var(--r-lg);
   background: var(--bg-2);
 }
 .entry-field {
   display: grid;
-  grid-template-columns: 4.8em minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  min-height: 52px;
+  gap: 2px 8px;
+  padding-block: 9px;
 }
 .entry-field + .entry-field {
-  border-top: 1px solid var(--border-strong);
+  border-top: 1px solid var(--border);
+}
+.entry-field label,
+.entry-field span {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.entry-field input,
+.entry-field output {
+  grid-column: 1;
+  min-height: 24px;
+  color: var(--text);
+  font-size: var(--fs-base);
+  overflow-wrap: anywhere;
 }
 .entry-field input {
   min-width: 0;
   border: 0;
-  padding-inline: 4px;
+  border-radius: var(--r-xs);
+  padding: 0;
   background: transparent;
 }
 .entry-field .ghost {
+  grid-area: 1 / 2 / 3 / 3;
   width: 40px;
   height: 44px;
   display: grid;
@@ -405,6 +438,9 @@ button.quiet.danger-text {
   font-weight: 600;
 }
 @media (hover: hover) {
+  .vault-entry .modal-close:hover {
+    background: var(--border);
+  }
   .vault-entry .choices button.primary:enabled:hover {
     background: #1d4eb1;
   }

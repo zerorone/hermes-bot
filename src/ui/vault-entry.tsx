@@ -129,17 +129,22 @@ export function VaultEntry({
           }
         >
           <div className="entry-fields" onInput={() => setFilled(complete())}>
-            <EntryField
-              t={t}
-              label={t("vault.entry.site")}
-              data-testid="vault-entry-site"
-              required
-              inputMode="url"
-              placeholder={t("passwords.sitePlaceholder")}
-              readOnly={!!origin}
-              defaultValue={origin}
-              onChange={(event) => setSite(origin || normalizeCardOrigin(event.target.value))}
-            />
+            {origin ? (
+              <label className="entry-field">
+                <span>{t("vault.entry.site")}</span>
+                <output data-testid="vault-entry-site">{origin}</output>
+              </label>
+            ) : (
+              <EntryField
+                t={t}
+                label={t("vault.entry.site")}
+                data-testid="vault-entry-site"
+                required
+                inputMode="url"
+                placeholder={t("passwords.sitePlaceholder")}
+                onChange={(event) => setSite(normalizeCardOrigin(event.target.value))}
+              />
+            )}
             <EntryField
               t={t}
               label={t("vault.entry.username")}
@@ -166,9 +171,11 @@ export function VaultEntry({
               placeholder={t("vault.entry.optional")}
             />
           </div>
-          <p className="secure-origin" aria-live="polite">
-            {site || t("passwords.problem.origin")}
-          </p>
+          {!origin && (
+            <p className="secure-origin" aria-live="polite">
+              {site || t("passwords.problem.origin")}
+            </p>
+          )}
           <label className="check">
             <input
               type="checkbox"
