@@ -1,20 +1,24 @@
 import { en, type MessageKey } from "./en";
 import { ptBR } from "./pt-BR";
+import { zhCN } from "./zh-CN";
 
-export type Locale = "pt-BR" | "en";
+export type Locale = "pt-BR" | "en" | "zh-CN";
 export type { MessageKey };
 
 const catalogs: Record<Locale, Record<MessageKey, string>> = {
   en,
   "pt-BR": ptBR,
+  "zh-CN": zhCN,
 };
 
 const STORAGE_KEY = "hermes-bot.locale";
 
-/** Brazilian Portuguese when the device asks for pt; English otherwise. */
+/** Simplified Chinese for zh, Brazilian Portuguese for pt, English otherwise. */
 export function detectLocale(languages: readonly string[] = navigatorLanguages()): Locale {
   for (const tag of languages) {
-    if (tag.toLowerCase().startsWith("pt")) return "pt-BR";
+    const lower = tag.toLowerCase();
+    if (lower.startsWith("zh")) return "zh-CN";
+    if (lower.startsWith("pt")) return "pt-BR";
   }
   return "en";
 }
@@ -28,7 +32,7 @@ function navigatorLanguages(): string[] {
 export function readLocale(): Locale {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored === "en" || stored === "pt-BR") return stored;
+    if (stored === "en" || stored === "pt-BR" || stored === "zh-CN") return stored;
   } catch {
     // Private mode can reject localStorage. Fall through to the device language.
   }

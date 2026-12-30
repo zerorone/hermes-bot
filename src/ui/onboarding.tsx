@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { EXAMPLE_SERVER_URL } from "../config";
-import type { MessageKey } from "../i18n";
+import type { Locale, MessageKey } from "../i18n";
 import { LockedFields, PendingButton, PendingNote, useSlowFlag } from "./pending-action";
 import { bannerText, Wing } from "./app-shared";
 import { InsecureServerNote } from "./insecure-server-note";
@@ -58,7 +58,7 @@ function GatewayServerField(props: {
 export function Onboarding(props: {
   t: (key: MessageKey) => string;
   locale: string;
-  setLocale: (locale: "pt-BR" | "en") => void;
+  setLocale: (locale: Locale) => void;
   serverUrl: string;
   setServerUrl: (value: string) => void;
   username: string;
@@ -236,10 +236,11 @@ export function Onboarding(props: {
               {props.t("onboarding.language")}
               <select
                 value={props.locale}
-                onChange={(event) => props.setLocale(event.target.value as "pt-BR" | "en")}
+                onChange={(event) => props.setLocale(event.target.value as Locale)}
               >
                 <option value="en">{props.t("settings.langEn")}</option>
                 <option value="pt-BR">{props.t("settings.langPt")}</option>
+                <option value="zh-CN">{props.t("settings.langZh")}</option>
               </select>
             </label>
             <label className="check">
