@@ -131,7 +131,6 @@ function ClarifyCard(props: {
   const locked = props.prompt.locked;
   const closed = props.prompt.status !== "open";
   const [drafts, setDrafts] = useState<Record<string, string[] | string>>({});
-  const sentLocks = useRef(new Set<string>());
   const testId =
     props.prompt.status === "expired"
       ? "clarify-expired"
@@ -149,16 +148,9 @@ function ClarifyCard(props: {
         : [...current, label]
       : [label];
     setDrafts((prev) => ({ ...prev, [qid]: next }));
-    if (multi) return;
-    // 最后一锁会让网关立即结算，多题至少留一题等整批提交。
-    if (
-      questions.length > 1 &&
-      questions.every((q) => q.qid === qid || q.qid in locked || sentLocks.current.has(q.qid))
-    )
-      return;
-    sentLocks.current.add(qid);
-    props.onLock?.(request.id, qid, label);
-    if (questions.length === 1) {
+    // 锁由所有窗口共享，跳过也会保留已锁答案。只有单题单选可以立即作答。
+    if (questions.length === 1 && !multi) {
+      props.onLock?.(request.id, qid, label);
       props.onAnswer(request.id, clarifySubmit({ [qid]: label }));
     }
   };

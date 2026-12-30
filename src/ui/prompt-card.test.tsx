@@ -41,8 +41,8 @@ function field(testId: string): HTMLInputElement {
   return node;
 }
 
-function buttonNamed(label: string): HTMLButtonElement {
-  const node = [...document.querySelectorAll("button")].find((item) => item.textContent === label);
+function buttonNamed(label: string, scope: ParentNode = document): HTMLButtonElement {
+  const node = [...scope.querySelectorAll("button")].find((item) => item.textContent === label);
   if (!(node instanceof HTMLButtonElement)) throw new Error(`missing button ${label}`);
   return node;
 }
@@ -107,7 +107,7 @@ describe("secure prompt windows", () => {
     await click(buttonNamed("Submit"));
     expect(answers).toEqual([{ answers: { q: '["B","C"]' }, outcome: "submitted" }]);
     await render({ ...prompt, status: "answered", locked: { q: '["B","C"]' } });
-    const choices = ["A", "B", "C", "B, C"].map(buttonNamed);
+    const choices = ["A", "B", "C", "B, C"].map((label) => buttonNamed(label));
     expect(choices.map((button) => button.getAttribute("aria-pressed"))).toEqual([
       "false",
       "true",
@@ -162,14 +162,50 @@ describe("secure prompt windows", () => {
     expect(answers).toEqual([{ answers: { q: '["B"]' }, outcome: "submitted" }]);
   });
 
-  it("does not settle a batch on the last choice before edits are submitted", async () => {
-    const prompt = shown("clarify", {
-      questions: [
-        { qid: "first", question: "First?", choices: ["A", "B"] },
-        { qid: "next", question: "Next?", choices: ["C", "D"] },
-      ],
+  const batch = shown("clarify", {
+    questions: [
+      { qid: "first", question: "First?", choices: ["A", "B"] },
+      { qid: "next", question: "Next?", choices: ["C", "D"] },
+    ],
+  });
+
+  it("only cancels when a preset is rewritten and the batch is skipped", async () => {
+    await render(batch);
+    await click(buttonNamed("A"));
+    await type(host.querySelector("input")!, "Revised");
+    expect(answers).toEqual([]);
+    await click(buttonNamed("Skip"));
+    expect(answers).toEqual([{ outcome: "cancelled" }]);
+    expect(lock).not.toHaveBeenCalled();
+  });
+
+  it("keeps two windows answering different questions on the same request independent", async () => {
+    const onAnswer = vi.fn();
+    const props = { t: tOf("en"), prompt: batch, onLock: lock, onAnswer };
+    await act(async () => {
+      root.render(
+        <>
+          <PromptCard {...props} />
+          <PromptCard {...props} />
+        </>,
+      );
     });
-    await render(prompt);
+    const [left, right] = host.querySelectorAll("article");
+    await click(buttonNamed("A", left));
+    await click(buttonNamed("C", right));
+    expect(buttonNamed("C", left).getAttribute("aria-pressed")).toBe("false");
+    expect(buttonNamed("A", right).getAttribute("aria-pressed")).toBe("false");
+    expect(lock).not.toHaveBeenCalled();
+    expect(onAnswer).not.toHaveBeenCalled();
+    await click(buttonNamed("Submit", right));
+    expect(onAnswer).toHaveBeenCalledExactlyOnceWith("req-1", {
+      answers: { first: null, next: "C" },
+      outcome: "submitted",
+    });
+  });
+
+  it("submits only the final batch edits and preserves existing server locks", async () => {
+    await render(batch);
     await click(buttonNamed("A"));
     const [first, next] = host.querySelectorAll("input");
     await type(first!, "Revised");
@@ -179,13 +215,13 @@ describe("secure prompt windows", () => {
     expect(buttonNamed("C").getAttribute("aria-pressed")).toBe("false");
     await click(buttonNamed("D"));
     expect(next!.value).toBe("");
-    expect(lock).toHaveBeenCalledExactlyOnceWith("req-1", "first", "A");
+    expect(lock).not.toHaveBeenCalled();
     expect(answers).toEqual([]);
     await click(buttonNamed("Submit"));
     expect(answers).toEqual([{ answers: { first: "Revised", next: "D" }, outcome: "submitted" }]);
 
-    lock.mockClear();
-    await render({ ...prompt, locked: { next: "C" } });
+    await render({ ...batch, locked: { next: "C" } });
+    expect(buttonNamed("C").disabled).toBe(true);
     await click(buttonNamed("B"));
     await type(host.querySelector("input")!, "Different");
     expect(buttonNamed("B").getAttribute("aria-pressed")).toBe("false");

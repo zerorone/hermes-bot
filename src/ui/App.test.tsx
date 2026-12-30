@@ -1183,10 +1183,11 @@ describe("App against the mock gateway", () => {
     await click(choice("Services"));
     await click(choice("Process"));
     await type(deadline!, "Friday");
+    const replies = () => fetch(`${ORIGIN}/mock/replies`).then((res) => res.json());
+    expect(await replies()).toEqual([]);
     await click(choice("Submit"));
     await waitFor(() => get("send").getAttribute("aria-label") === "Send", "the end of the turn");
-    const replies = await fetch(`${ORIGIN}/mock/replies`).then((res) => res.json());
-    expect(replies).toEqual([
+    expect(await replies()).toEqual([
       {
         id: "srq-1",
         result: {
@@ -1196,12 +1197,7 @@ describe("App against the mock gateway", () => {
         error: null,
       },
     ]);
-    expect(mock.state.calls.filter((call) => call.method === "clarify.lock")).toEqual([
-      {
-        method: "clarify.lock",
-        params: { request_id: "srq-1", question_id: "tone", answer: "Warm" },
-      },
-    ]);
+    expect(mock.state.calls.some((call) => call.method === "clarify.lock")).toBe(false);
     expect(get("clarify-answered").textContent).toContain("Custom tone");
     expect(choice("Warm").getAttribute("aria-pressed")).toBe("false");
     expect(choice("Services").getAttribute("aria-pressed")).toBe("true");
