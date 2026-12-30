@@ -17,7 +17,7 @@ import type { Updater } from "./useUpdater";
 import type { UpdatePhase } from "../updater/policy";
 import { detectPlatform } from "../about/info";
 import { keyLabels, SHORTCUTS } from "./shortcuts";
-import { phoneApp } from "./phone-nav";
+import { phoneApp, useNarrowLayout } from "./phone-nav";
 import type { HostGateways } from "../gateways";
 import { findGateway } from "../gateways";
 import { GatewaysSection } from "./gateways-ui";
@@ -80,7 +80,9 @@ export function Settings(props: {
   };
 }) {
   const { t } = props;
-  const [section, setSection] = useState<SettingsSection>(props.initialSection ?? "home");
+  const narrow = useNarrowLayout();
+  const [selected, setSection] = useState<SettingsSection>(props.initialSection ?? "home");
+  const section = !narrow && selected === "home" ? "general" : selected;
   const [password, setPassword] = useState("");
   const [server, setServer] = useState(props.serverUrl);
   const [user, setUser] = useState(props.username);
@@ -110,22 +112,19 @@ export function Settings(props: {
     props.onClose();
   };
   const parent = parentSection(section);
-  const back = () => {
-    if (busy) return;
-    if (dirty) {
+  const navigate = (next: SettingsSection) => {
+    if (busy || next === section) return;
+    if (section === "account") {
       setPassword("");
       setServer(props.serverUrl);
       setUser(props.username);
     }
     action.setError("");
-    setSection(parent === "close" ? "home" : parent);
+    setSection(next);
   };
-  /** Escape and the backdrop: a section goes back to the list first. */
-  const dismiss = () => {
-    if (busy) return;
-    if (parent === "close") close();
-    else back();
-  };
+  const back = () => navigate(parent === "general" ? "general" : "home");
+  const showBack = section === "shortcuts" || (narrow && section !== "home");
+  const dismiss = showBack ? back : close;
   const titles: Record<SettingsSection, string> = {
     home: t("settings.title"),
     general: t("settings.sectionGeneral"),
@@ -150,55 +149,18 @@ export function Settings(props: {
         : t("settings.themeSystem");
   const showFooterSave = section === "account" && accountFields;
 
-  let content: ReactNode;
-  if (section === "home") {
-    content = (
-      <>
-        <nav className="settings-nav" aria-label={t("settings.title")}>
+  const navigation = (
+    <nav className="settings-index" aria-label={titles.home}>
+      <section>
+        <h3>{t("settings.groupApp")}</h3>
+        <div className="settings-nav">
           <SectionRow
             testId="settings-open-general"
             title={titles.general}
             summary={generalSummary({ language: languageLabel, theme: themeLabel })}
-            onOpen={() => setSection("general")}
+            current={section === "general" || section === "shortcuts"}
+            onOpen={() => navigate("general")}
           />
-          <SectionRow
-            testId="settings-open-account"
-            title={titles.account}
-            summary={accountSummary({ connection: active?.name, who, host })}
-            onOpen={() => setSection("account")}
-          />
-          <SectionRow
-            testId="settings-open-gateway"
-            title={titles.gateway}
-            summary={
-              multiGateway
-                ? t("settings.sectionGatewayMany").replace("{name}", gatewayName ?? host)
-                : t("settings.sectionGatewayHint")
-            }
-            onOpen={() => setSection("gateway")}
-          />
-        </nav>
-        {props.onAccess ? (
-          <nav className="settings-nav" aria-label={t("access.open")}>
-            <SectionRow
-              testId="settings-access"
-              title={t("access.open")}
-              summary={t("access.openHint").replace("{bot}", props.botName ?? "")}
-              onOpen={props.onAccess}
-            />
-          </nav>
-        ) : null}
-        {props.serverUrl.trim() ? (
-          <nav className="settings-nav" aria-label={t("agentLinks.title")}>
-            <SectionRow
-              testId="settings-open-agent"
-              title={t("agentLinks.open")}
-              summary={t("agentLinks.openHint")}
-              onOpen={() => setSection("agent")}
-            />
-          </nav>
-        ) : null}
-        <nav className="settings-nav" aria-label={t("settings.about")}>
           <SectionRow
             testId="settings-about"
             title={t("about.open")}
@@ -207,57 +169,117 @@ export function Settings(props: {
               available: update,
             })}
             badge={Boolean(update)}
-            onOpen={() => setSection("about")}
+            current={section === "about"}
+            onOpen={() => navigate("about")}
           />
-        </nav>
-      </>
-    );
+        </div>
+      </section>
+      <section>
+        <h3>{t("settings.groupServices")}</h3>
+        <div className="settings-nav">
+          <SectionRow
+            testId="settings-open-account"
+            title={titles.account}
+            summary={accountSummary({ connection: active?.name, who, host })}
+            current={section === "account"}
+            onOpen={() => navigate("account")}
+          />
+          <SectionRow
+            testId="settings-open-gateway"
+            title={titles.gateway}
+            summary={[
+              multiGateway
+                ? t("settings.sectionGatewayMany").replace("{name}", gatewayName ?? host)
+                : t("settings.sectionGatewayHint"),
+              props.serverUrl.trim() && t(props.connected ? "status.open" : "status.closed"),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            current={section === "gateway"}
+            onOpen={() => navigate("gateway")}
+          />
+          {props.serverUrl.trim() ? (
+            <SectionRow
+              testId="settings-open-agent"
+              title={t("agentLinks.open")}
+              summary={t("agentLinks.openHint")}
+              current={section === "agent"}
+              onOpen={() => navigate("agent")}
+            />
+          ) : null}
+        </div>
+      </section>
+      {props.onAccess ? (
+        <section>
+          <h3>{t("settings.groupBot")}</h3>
+          <div className="settings-nav">
+            <SectionRow
+              testId="settings-access"
+              title={t("access.open")}
+              summary={t("access.openHint").replace("{bot}", props.botName ?? props.profile)}
+              onOpen={() => {
+                if (!busy) props.onAccess?.();
+              }}
+            />
+          </div>
+        </section>
+      ) : null}
+    </nav>
+  );
+
+  let content: ReactNode;
+  if (section === "home") {
+    content = navigation;
   } else if (section === "general") {
     content = (
       <div className="settings-page" data-testid="settings-general">
-        <div className="field">
-          <span id="settings-language">{t("onboarding.language")}</span>
-          <Segmented
-            labelledBy="settings-language"
-            value={props.locale}
-            options={[
-              { value: "en", label: t("settings.langEn") },
-              { value: "pt-BR", label: t("settings.langPt") },
-              { value: "zh-CN", label: t("settings.langZh") },
-            ]}
-            onChange={(value) => props.setLocale(value as Locale)}
-          />
+        <div className="settings-options">
+          <div className="field">
+            <span id="settings-language">{t("onboarding.language")}</span>
+            <Segmented
+              labelledBy="settings-language"
+              value={props.locale}
+              options={[
+                { value: "en", label: t("settings.langEn") },
+                { value: "pt-BR", label: t("settings.langPt") },
+                { value: "zh-CN", label: t("settings.langZh") },
+              ]}
+              onChange={(value) => props.setLocale(value as Locale)}
+            />
+          </div>
+          <div className="field">
+            <span id="settings-theme-label">{t("settings.theme")}</span>
+            <Segmented
+              labelledBy="settings-theme-label"
+              testId="settings-theme"
+              value={theme}
+              options={[
+                { value: "system", label: t("settings.themeSystem") },
+                { value: "light", label: t("settings.themeLight") },
+                { value: "dark", label: t("settings.themeDark") },
+              ]}
+              onChange={(value) => setTheme(value as Theme)}
+            />
+          </div>
         </div>
-        <div className="field">
-          <span id="settings-theme-label">{t("settings.theme")}</span>
-          <Segmented
-            labelledBy="settings-theme-label"
-            testId="settings-theme"
-            value={theme}
-            options={[
-              { value: "system", label: t("settings.themeSystem") },
-              { value: "light", label: t("settings.themeLight") },
-              { value: "dark", label: t("settings.themeDark") },
-            ]}
-            onChange={(value) => setTheme(value as Theme)}
+        <div className="settings-options">
+          <SwitchRow
+            label={t("settings.notify")}
+            checked={props.notifyEnabled}
+            testId="settings-notify"
+            onChange={props.onNotify}
           />
+          <SwitchRow
+            label={t("debug.enable")}
+            checked={props.debugEnabled}
+            onChange={props.onDebug}
+          />
+          {props.debugEnabled ? (
+            <p className="note">
+              {t("debug.hint")} {props.debugPath}
+            </p>
+          ) : null}
         </div>
-        <SwitchRow
-          label={t("settings.notify")}
-          checked={props.notifyEnabled}
-          testId="settings-notify"
-          onChange={props.onNotify}
-        />
-        <SwitchRow
-          label={t("debug.enable")}
-          checked={props.debugEnabled}
-          onChange={props.onDebug}
-        />
-        {props.debugEnabled ? (
-          <p className="note">
-            {t("debug.hint")} {props.debugPath}
-          </p>
-        ) : null}
         <p className="note">{t("settings.preferencesNote")}</p>
         {phoneApp() ? null : (
           <nav className="settings-nav" aria-label={t("settings.shortcutsRow")}>
@@ -265,7 +287,7 @@ export function Settings(props: {
               testId="settings-open-shortcuts"
               title={t("settings.shortcutsRow")}
               summary={t("settings.shortcutsHint")}
-              onOpen={() => setSection("shortcuts")}
+              onOpen={() => navigate("shortcuts")}
             />
           </nav>
         )}
@@ -449,8 +471,14 @@ export function Settings(props: {
           );
         }}
       >
+        {!narrow && (
+          <aside className="settings-sidebar">
+            <h2>{titles.home}</h2>
+            <LockedFields locked={busy}>{navigation}</LockedFields>
+          </aside>
+        )}
         <header className="sheet-head settings-head">
-          {section === "home" ? null : (
+          {showBack ? (
             <div className="settings-backrow">
               <button
                 type="button"
@@ -463,7 +491,7 @@ export function Settings(props: {
                 <span>{parent === "close" ? titles.home : titles[parent]}</span>
               </button>
             </div>
-          )}
+          ) : null}
           <h2 id="settings-title">{titles[section]}</h2>
           <button
             type="button"
@@ -477,9 +505,11 @@ export function Settings(props: {
             ×
           </button>
         </header>
-        <LockedFields locked={busy}>{content}</LockedFields>
-        <FormError text={action.error} />
-        <PendingNote show={action.slow} text={t("pending.slowSaveSettings")} />
+        <div className="settings-content" key={section}>
+          <LockedFields locked={busy}>{content}</LockedFields>
+          <FormError text={action.error} />
+          <PendingNote show={action.slow} text={t("pending.slowSaveSettings")} />
+        </div>
         {showFooterSave ? (
           <div className="choices">
             <button className="quiet" type="button" disabled={busy} onClick={back}>
@@ -591,6 +621,7 @@ function SectionRow(props: {
   testId: string;
   title: string;
   summary: string;
+  current?: boolean;
   /** An accent dot, as on the update card, for something new. */
   badge?: boolean;
   /** Opens outside the app: an external-link mark instead of the chevron. */
@@ -604,6 +635,7 @@ function SectionRow(props: {
       type="button"
       className="settings-nav-row"
       data-testid={props.testId}
+      aria-current={props.current ? "page" : undefined}
       aria-label={props.label ? `${props.title}, ${props.label}` : undefined}
       onClick={props.onOpen}
     >

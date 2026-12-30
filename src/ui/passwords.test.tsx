@@ -7,6 +7,7 @@ import { createRoot, type Root as ReactRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startMock } from "../../mock/gateway.mjs";
 import { Root } from "./root";
+import { installOverlayEscape, resetOverlayState } from "./overlays";
 import { carryPreviewSignIn } from "../gateways";
 
 const PORT = 18761;
@@ -48,9 +49,8 @@ async function submit(testId: string) {
 }
 
 async function type(testId: string, value: string) {
-  const input = get(testId) as HTMLInputElement | HTMLSelectElement;
-  const proto =
-    input instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  const input = get(testId);
+  const proto = Object.getPrototypeOf(input);
   await act(async () => {
     Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(input, value);
     input.dispatchEvent(
@@ -71,13 +71,6 @@ async function openPasswords() {
   await waitFor(() => find("passwords") !== null, "the section");
 }
 
-/** Opens a row's ⋯ menu and picks an item in it. */
-async function pick(more: string, item: string) {
-  await click(get(more));
-  await waitFor(() => find(item) !== null, item);
-  await click(get(item));
-}
-
 const accessText = () => find("settings-access-panel")?.textContent ?? "";
 
 describe("Passwords & Logins", () => {
@@ -86,6 +79,8 @@ describe("Passwords & Logins", () => {
 
   beforeEach(async () => {
     localStorage.clear();
+    resetOverlayState();
+    installOverlayEscape();
     delete process.env.HERMES_MOCK_NO_VAULT;
     mock = await startMock({ port: PORT });
     host = document.createElement("div");
@@ -114,11 +109,92 @@ describe("Passwords & Logins", () => {
     await mock.close();
   });
 
+  it("explains immediate and pending changes across the Chinese bot tabs", async () => {
+    await click(get("account-menu"));
+    await click(get("account-settings"));
+    await click(get("settings-open-general"));
+    await click(get("settings").querySelector('[data-value="zh-CN"]')!);
+    await click(get("settings-close"));
+    await openPasswords();
+    expect(get("settings-profile").textContent).toBe("资料");
+    expect(get("settings-access").textContent).toBe("访问权限");
+    expect(get("edit-save-mode").textContent).toContain("立即生效");
+    await click(get("settings-profile"));
+    await type("edit-bot-description", "My draft");
+    expect(get("edit-save-mode").textContent).toContain("保存后生效");
+    await click(get("settings-tools"));
+    expect(get("edit-save-mode").textContent).toContain("资料尚未保存");
+    await click(get("panel-back"));
+    expect(get("confirm-discard").textContent).toContain("资料");
+    await click(get("keep-editing"));
+    await click(get("settings-profile"));
+    expect((get("edit-bot-description") as HTMLTextAreaElement).value).toBe("My draft");
+  });
+
+  it("masks an account even in its label and opens metadata without another vault call", async () => {
+    const item = mock.state.vault.default[0];
+    item.label = "Work DEMO@example.com";
+    await openPasswords();
+    await waitFor(() => find("passwords-item-vault_github") !== null, "the saved login");
+    const row = get("passwords-item-vault_github");
+    expect(row.outerHTML.toLowerCase()).not.toContain("demo@example.com");
+    expect(row).toBeInstanceOf(HTMLButtonElement);
+    expect(row.querySelector("strong")?.textContent).toBe("github.com");
+    expect(row.textContent).toContain("•••");
+    expect(row.textContent).toContain("2FA");
+    const calls = () => mock.state.calls.filter((call) => call.method.startsWith("vault."));
+    const before = calls();
+    await click(row);
+    const detail = get("passwords-detail");
+    expect(document.activeElement).toBe(get("passwords-detail-back"));
+    expect(get("panel-back").closest("[hidden]")).not.toBeNull();
+    expect(detail.textContent).toContain("demo@example.com");
+    expect(detail.textContent).toContain("Hermes vault");
+    expect(detail.querySelector("input")).toBeNull();
+    expect(find("passwords-list")).toBeNull();
+    await click(get("passwords-edit-vault_github"));
+    expect((get("passwords-otp") as HTMLInputElement).value).toBe("");
+    await click(get("passwords-form-close"));
+    await click(get("passwords-remove-vault_github"));
+    await click(get("passwords-confirm-remove").querySelector("button[type=button]")!);
+    expect(find("passwords-detail")).not.toBeNull();
+    await click(get("passwords-detail-back"));
+    expect(listText()).toContain("github.com");
+    expect(document.activeElement).toBe(get("passwords-item-vault_github"));
+    expect(calls()).toEqual(before);
+  });
+
+  it("distinguishes same-site accounts with overlapping masks and keeps the search on Back", async () => {
+    for (const name of ["dawn", "dana", "dora"]) {
+      const identifier = name + "@example.com";
+      mock.state.vault.default.push({
+        ...mock.state.vault.default[0],
+        id: name,
+        label: identifier,
+        identifier,
+      });
+    }
+    await openPasswords();
+    await waitFor(() => !!find("passwords-search"), "the search field");
+    await type("passwords-search", "github");
+    expect(get("passwords-item-dawn").textContent).not.toBe(get("passwords-item-dana").textContent);
+    expect(get("passwords-item-dora").textContent).not.toBe(get("passwords-item-dana").textContent);
+    expect(listText()).not.toContain("dana@example.com");
+    await click(get("passwords-item-dana"));
+    expect(get("passwords-detail").textContent).toContain("dana@example.com");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    });
+    expect((get("passwords-search") as HTMLInputElement).value).toBe("github");
+    expect(find("passwords-item-vault_mercado")).toBeNull();
+  });
+
   it("lists, adds, edits and removes the open bot's logins without a password coming back", async () => {
     await openPasswords();
     await waitFor(() => listText().includes("GitHub"), "the saved logins");
     expect(accessText()).toContain("Este computador");
-    expect(listText()).toContain("demo@example.com · github.com");
+    expect(listText()).toContain("github.com");
+    expect(listText()).not.toContain("demo@example.com");
     expect(listText()).toContain("2FA");
     const listCall = mock.state.calls.find((call) => call.method === "vault.list");
     expect(listCall?.params.profile).toBe("default");
@@ -132,13 +208,17 @@ describe("Passwords & Logins", () => {
     await type("passwords-identifier", "me@example.com");
     await type("passwords-password", "hunter2-secret");
     await submit("passwords-form");
-    await waitFor(() => listText().includes("me@example.com"), "the new login");
+    await waitFor(() => listText().includes("gitlab.com"), "the new login");
+    expect(listText()).not.toContain("me@example.com");
     const added = mock.state.vault.default.find((item) => item.origin === "https://gitlab.com");
     expect(added?.label).toBe("gitlab.com");
     expect(mock.state.vaultSecrets.get(added!.id)?.password).toBe("hunter2-secret");
     expect(document.body.innerHTML).not.toContain("hunter2-secret");
 
-    await pick(`passwords-more-${added!.id}`, `passwords-edit-${added!.id}`);
+    await click(get(`passwords-item-${added!.id}`));
+    expect(get("passwords-detail").textContent).toContain("me@example.com");
+    expect(document.body.innerHTML).not.toContain("hunter2-secret");
+    await click(get(`passwords-edit-${added!.id}`));
     await waitFor(() => find("passwords-form") !== null, "the edit form");
     expect((get("passwords-password") as HTMLInputElement).value).toBe("");
     await type("passwords-label", "GitLab");
@@ -151,16 +231,27 @@ describe("Passwords & Logins", () => {
     });
     expect(mock.state.vaultSecrets.get(added!.id)?.password).toBe("hunter2-secret");
 
-    await pick(`passwords-more-${added!.id}`, `passwords-remove-${added!.id}`);
+    await click(get(`passwords-item-${added!.id}`));
+    await click(get(`passwords-remove-${added!.id}`));
     await waitFor(() => find("passwords-confirm-remove") !== null, "the confirmation");
     await submit("passwords-confirm-remove");
-    await waitFor(() => !listText().includes("GitLab"), "the removal");
+    await waitFor(
+      () => listText().includes("GitHub") && !listText().includes("GitLab"),
+      "the removal",
+    );
     expect(mock.state.vault.default.some((item) => item.id === added!.id)).toBe(false);
   });
 
   it("works on the bot that is open", async () => {
+    await openPasswords();
+    await waitFor(() => !!find("passwords-item-vault_github"), "the first bot's login");
+    await click(get("passwords-item-vault_github"));
+    await click(get("passwords-remove-vault_github"));
     await click(get("bot-pesquisa"));
     await waitFor(() => get("bot-pesquisa").className.includes("selected"), "the other bot");
+    expect(find("passwords-detail")).toBeNull();
+    expect(find("passwords-confirm-remove")).toBeNull();
+    expect(mock.state.calls.some((call) => call.method === "vault.remove")).toBe(false);
     await openPasswords();
     await waitFor(() => find("passwords-empty") !== null, "the other bot's empty vault");
     expect(find("passwords-bot")).toBeNull();
@@ -184,10 +275,12 @@ describe("Passwords & Logins", () => {
     await type("passwords-master", "demo");
     await submit("passwords-unlock-form");
     await waitFor(() => listText().includes("Netflix"), "the manager's logins");
-    expect(find("passwords-edit-op_netflix")).toBeNull();
-    expect(find("passwords-remove-op_netflix")).toBeNull();
     expect(get("passwords-item-op_netflix").textContent).toContain("1Password");
     expect(get("passwords-manager-onepassword").textContent).toContain("Unlocked");
+    await click(get("passwords-item-op_netflix"));
+    expect(get("passwords-detail").textContent).toContain("Managed in 1Password");
+    expect(find("passwords-edit-op_netflix")).toBeNull();
+    expect(find("passwords-remove-op_netflix")).toBeNull();
   });
 
   it("shows the logins of the gateway that is open", async () => {

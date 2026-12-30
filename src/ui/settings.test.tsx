@@ -58,8 +58,23 @@ describe("Settings sections", () => {
     act(async () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
+  const resize = async (width: number) =>
+    act(async () => {
+      window.innerWidth = width;
+      window.dispatchEvent(new Event("resize"));
+    });
+  const typePassword = async () =>
+    act(async () => {
+      const input = find("settings-password")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        input,
+        "draft",
+      );
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
 
   beforeEach(() => {
+    window.innerWidth = 1080;
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -69,7 +84,67 @@ describe("Settings sections", () => {
     host.remove();
   });
 
-  it("opens on a list of sections, each in place with a way back", async () => {
+  it("keeps desktop sections beside one active page and closes on Escape", async () => {
+    const onClose = vi.fn();
+    const onAccess = vi.fn();
+    const onSave = vi.fn();
+    await act(async () =>
+      root.render(<Settings {...props({ onClose, onAccess, onSave, botName: "Atlas" })} />),
+    );
+    expect(find("settings-open-general")?.getAttribute("aria-current")).toBe("page");
+    expect(find("settings-theme")).not.toBeNull();
+    expect(find("settings-access")?.textContent).toContain("Atlas");
+    expect(find("settings-access")?.textContent).toContain("side panel");
+    await click("settings-open-account");
+    expect(find("settings-open-account")?.getAttribute("aria-current")).toBe("page");
+    expect(find("settings-theme")).toBeNull();
+    expect(find("settings-back")).toBeNull();
+    await typePassword();
+    await resize(800);
+    expect(find("settings-open-general")).toBeNull();
+    expect(find("settings-back")).not.toBeNull();
+    await resize(801);
+    expect((find("settings-password") as HTMLInputElement).value).toBe("draft");
+    expect(host.querySelectorAll("form")).toHaveLength(1);
+    await click("settings-open-general");
+    await click("settings-open-account");
+    expect((find("settings-password") as HTMLInputElement).value).toBe("");
+    expect(onSave).not.toHaveBeenCalled();
+    await escape();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps busy account changes in place and clears errors on navigation", async () => {
+    let fail!: (reason: Error) => void;
+    const onSave = () =>
+      new Promise<void>((_, reject) => {
+        fail = reject;
+      });
+    const onClose = vi.fn();
+    const onAccess = vi.fn();
+    await act(async () =>
+      root.render(
+        <Settings {...props({ initialSection: "account", onSave, onClose, onAccess })} />,
+      ),
+    );
+    await typePassword();
+    await click("settings-save");
+    await click("settings-open-general");
+    await click("settings-access");
+    await escape();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onAccess).not.toHaveBeenCalled();
+    expect(find("settings-account")).not.toBeNull();
+    await act(async () => fail(new Error("Sign-in failed")));
+    expect(find("form-error")?.textContent).toBe("Sign-in failed");
+    await click("settings-open-general");
+    expect(find("form-error")).toBeNull();
+    await click("settings-open-account");
+    expect((find("settings-password") as HTMLInputElement).value).toBe("");
+  });
+
+  it("opens on a narrow list of sections, each in place with a way back", async () => {
+    await resize(390);
     const onClose = vi.fn();
     await act(async () => root.render(<Settings {...props({ onClose })} />));
     expect(document.getElementById("settings-title")?.textContent).toBe("Settings");
@@ -121,6 +196,7 @@ describe("Settings sections", () => {
   });
 
   it("keeps the account form where there are no saved connections", async () => {
+    await resize(390);
     await act(async () => root.render(<Settings {...props({ initialSection: "account" })} />));
     expect((find("settings-server") as HTMLInputElement).value).toBe("https://casa.example");
     expect((find("settings-save") as HTMLButtonElement).disabled).toBe(true);
@@ -129,6 +205,7 @@ describe("Settings sections", () => {
   });
 
   it("opens About in place, with a way back to the list", async () => {
+    await resize(390);
     await act(async () => root.render(<Settings {...props()} />));
     expect(find("settings-about")?.textContent).toContain(`Version ${__APP_VERSION__}`);
     await click("settings-about");
@@ -169,6 +246,7 @@ describe("Settings sections", () => {
   });
 
   it("opens the pages left to the Hermes Agent in the browser", async () => {
+    await resize(390);
     await act(async () => root.render(<Settings {...props()} />));
     expect(find("settings-open-agent")?.textContent).toContain("Open in Hermes");
     await click("settings-open-agent");
@@ -182,8 +260,13 @@ describe("Settings sections", () => {
     expect(find("settings-open-agent")).not.toBeNull();
   });
 
-  it("hides the Hermes Agent row without a server", async () => {
+  it("omits unavailable entries and empty groups with no server or open bot", async () => {
     await act(async () => root.render(<Settings {...props({ serverUrl: "" })} />));
     expect(find("settings-open-agent")).toBeNull();
+    expect(find("settings-access")).toBeNull();
+    expect([...host.querySelectorAll("nav h3")].map((heading) => heading.textContent)).toEqual([
+      "App preferences",
+      "Account and services",
+    ]);
   });
 });

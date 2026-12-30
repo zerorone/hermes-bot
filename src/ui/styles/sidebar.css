@@ -243,10 +243,71 @@
   overscroll-behavior: contain;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding-top: 8px;
   padding-bottom: 16px;
   align-content: start;
+}
+.edit-body > fieldset.plain {
+  grid-template-columns: minmax(0, 1fr);
+}
+.edit-tab-form h3,
+.edit-soul label strong {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.edit-tab-form .note,
+.edit-tools .tool-row small {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+.edit-tab-form {
+  overflow-wrap: anywhere;
+}
+.edit-tab-form .edit-preview {
+  flex-direction: row;
+  gap: 12px;
+  padding: 12px;
+  background: var(--bg);
+  border-radius: var(--r-lg);
+}
+.edit-tab-form .edit-preview .note {
+  text-align: left;
+}
+.edit-tools h3 {
+  margin-block: 20px 4px;
+}
+.edit-tools > h3:first-child {
+  margin-top: 0;
+}
+.edit-tools > h3 + .note {
+  margin-bottom: 8px;
+}
+.edit-tools .tool-row {
+  background: var(--bg);
+  padding: 12px;
+  border: 0;
+  font-size: var(--fs-md);
+}
+.edit-tools .tool-row + .tool-row {
+  border-top: 1px solid var(--border);
+}
+.edit-tools .note + .tool-row {
+  border-radius: var(--r-md) var(--r-md) 0 0;
+}
+.edit-tools .tool-row:not(:has(+ .tool-row)) {
+  border-bottom-left-radius: var(--r-md);
+  border-bottom-right-radius: var(--r-md);
+}
+.edit-soul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.edit-soul label {
+  margin-top: 8px;
 }
 .edit-footer {
   flex: none;
@@ -320,9 +381,8 @@
   font-size: var(--fs-sm);
   color: var(--text-muted);
 }
-.edit-footer .footer-note.ok::before {
-  content: "✓ ";
-  color: var(--success);
+.edit-footer .footer-note.ok {
+  color: var(--success-text);
 }
 .edit-tabs button[aria-selected="true"] {
   background: var(--bg);
@@ -361,8 +421,6 @@
   border-top: 1px solid var(--danger-border);
 }
 .danger-zone h3 {
-  margin: 0;
-  font-size: var(--fs-md);
   color: var(--danger-hover);
 }
 .copy-zone {
@@ -371,10 +429,6 @@
   margin-top: 8px;
   padding-top: 16px;
   border-top: 1px solid var(--border);
-}
-.copy-zone h3 {
-  margin: 0;
-  font-size: var(--fs-md);
 }
 .inline-action {
   display: flex;

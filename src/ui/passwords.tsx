@@ -20,6 +20,7 @@ import {
   type VaultSource,
 } from "../vault/vault";
 import { ConfirmDialog } from "./dialogs";
+import { useOverlay } from "./overlays";
 import {
   AccessSection,
   AccessSubHead,
@@ -28,7 +29,6 @@ import {
   type RowAction,
   type StatusTone,
 } from "./integration-row";
-import type { MenuItem } from "./menu";
 import {
   FormError,
   LockedFields,
@@ -47,7 +47,8 @@ type Load =
   | { state: "ready"; items: VaultItem[]; sources: VaultSource[] };
 
 type View =
-  | { kind: "list" }
+  | { kind: "list"; returnTo?: VaultItem }
+  | { kind: "detail"; item: VaultItem }
   | { kind: "login"; editing: VaultItem | null }
   | { kind: "unlock"; source: VaultSource };
 
@@ -76,7 +77,6 @@ export function PasswordsSection(props: {
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [view, setView] = useState<View>({ kind: "list" });
   const [query, setQuery] = useState("");
-  const [removing, setRemoving] = useState<VaultItem | null>(null);
   const [busy, setBusy] = useState(false);
   const manager = usePendingAction();
   const tRef = useRef(t);
@@ -94,18 +94,21 @@ export function PasswordsSection(props: {
 
   const reload = useCallback(async () => {
     const mine = ++generation.current;
+    setView({ kind: "list" });
     if (!props.connected) {
       setLoad({ state: "offline" });
       return;
     }
-    setLoad((current) => (current.state === "ready" ? current : { state: "loading" }));
+    setLoad({ state: "loading" });
     try {
       const calls = api();
       const [items, sources] = await Promise.all([
         calls.list(),
         calls.sources().catch(() => [] as VaultSource[]),
       ]);
-      if (mine === generation.current) setLoad({ state: "ready", items, sources });
+      if (mine !== generation.current) return;
+      if (items.length <= 4) setQuery("");
+      setLoad({ state: "ready", items, sources });
     } catch (failure) {
       if (mine !== generation.current) return;
       if (isMethodNotFound(failure)) setLoad({ state: "unsupported" });
@@ -114,8 +117,6 @@ export function PasswordsSection(props: {
   }, [api, props.connected]);
 
   useEffect(() => {
-    setLoad({ state: "loading" });
-    setView({ kind: "list" });
     setQuery("");
     void reload();
   }, [reload]);
@@ -139,121 +140,109 @@ export function PasswordsSection(props: {
   }
 
   const managers = load.state === "ready" ? managerSources(load.sources) : [];
-  let body;
+  const back = () => setView({ kind: "list" });
+  const open = (item: VaultItem) => setView({ kind: "detail", item });
+  if (view.kind === "detail" && load.state === "ready") {
+    const { item } = view;
+    return (
+      <ItemDetail
+        t={t}
+        item={item}
+        sourceName={sourceName(load.sources, item.backend)}
+        onBack={() => setView({ kind: "list", returnTo: item })}
+        onEdit={() => setView({ kind: "login", editing: item })}
+        onRemove={async () => {
+          await api().remove(item.id);
+          await reload();
+        }}
+      />
+    );
+  }
   if (view.kind === "login") {
-    body = (
+    return (
       <LoginEditor
         t={t}
         editing={view.editing}
         gatewayName={props.gatewayName}
         botName={botName}
         onBusy={setBusy}
-        onCancel={() => setView({ kind: "list" })}
+        onCancel={() => (view.editing ? open(view.editing) : back())}
         onSave={async (form) => {
           await api().saveLogin(form, view.editing);
-          setView({ kind: "list" });
           await reload();
         }}
       />
     );
-  } else if (view.kind === "unlock") {
-    body = (
+  }
+  if (view.kind === "unlock") {
+    return (
       <UnlockManager
         t={t}
         source={view.source}
         onBusy={setBusy}
-        onCancel={() => setView({ kind: "list" })}
+        onCancel={back}
         onUnlock={async (password) => {
           await api().unlock(view.source.name, password);
-          setView({ kind: "list" });
           await reload();
         }}
       />
     );
-  } else {
-    body = (
-      <AccessSection
-        title={t("passwords.title")}
-        testId="passwords"
-        add={
-          load.state === "ready"
-            ? {
-                label: t("passwords.add"),
-                testId: "passwords-add",
-                disabled: locked,
-                onClick: () => setView({ kind: "login", editing: null }),
-              }
-            : null
-        }
-      >
-        <p className="note access-lead">{t("passwords.lead")}</p>
-        <PasswordsBody
-          t={t}
-          load={load}
-          query={query}
-          setQuery={setQuery}
-          locked={locked}
-          onRetry={() => {
-            setLoad({ state: "loading" });
-            void reload();
-          }}
-          onEdit={(item) => setView({ kind: "login", editing: item })}
-          onRemove={setRemoving}
-        />
-        {managers.length > 0 ? (
-          <div className="access-list-wrap" data-testid="passwords-managers">
-            <h4 className="access-subtitle">{t("passwords.managers")}</h4>
-            <ul className="access-list">
-              {managers.map((source) => (
-                <ManagerRow
-                  key={source.name}
-                  t={t}
-                  source={source}
-                  disabled={locked}
-                  onUnlock={() => {
-                    manager.setError("");
-                    setView({ kind: "unlock", source });
-                  }}
-                  onLock={() => void managerAction(() => api().lock(source.name))}
-                  onToggle={(enabled) =>
-                    void managerAction(() => api().setSource(source.name, enabled))
-                  }
-                />
-              ))}
-            </ul>
-            <p className="note">{t("passwords.managersNote")}</p>
-            <FormError text={manager.error} testId="passwords-manager-error" />
-          </div>
-        ) : null}
-      </AccessSection>
-    );
   }
-
   return (
-    <>
-      {body}
-      {removing ? (
-        <ConfirmDialog
-          title={fill(t("passwords.removeTitle"), { name: removing.label })}
-          body={fill(t("passwords.removeBody"), {
-            site: siteOf(removing.origin) || removing.label,
-          })}
-          confirmLabel={t("passwords.remove")}
-          cancelLabel={t("nav.cancel")}
-          pendingLabel={t("passwords.removing")}
-          slowText={t("passwords.removing")}
-          errorFallback={t("passwords.removeFailed")}
-          danger
-          testId="passwords-confirm-remove"
-          onCancel={() => setRemoving(null)}
-          onConfirm={async () => {
-            await api().remove(removing.id);
-            setRemoving(null);
-            await reload();
-          }}
-        />
+    <AccessSection
+      title={t("passwords.title")}
+      testId="passwords"
+      add={
+        load.state === "ready"
+          ? {
+              label: t("passwords.add"),
+              testId: "passwords-add",
+              disabled: locked,
+              onClick: () => setView({ kind: "login", editing: null }),
+            }
+          : null
+      }
+    >
+      <p className="note access-lead">{t("passwords.lead")}</p>
+      <PasswordsBody
+        t={t}
+        load={load}
+        query={query}
+        setQuery={(value) => {
+          back();
+          setQuery(value);
+        }}
+        returnTo={view.kind === "list" ? view.returnTo : undefined}
+        locked={locked}
+        onRetry={() => void reload()}
+        onOpen={open}
+      />
+      {managers.length > 0 ? (
+        <div className="access-list-wrap" data-testid="passwords-managers">
+          <h4 className="access-subtitle">{t("passwords.managers")}</h4>
+          <ul className="access-list">
+            {managers.map((source) => (
+              <ManagerRow
+                key={source.name}
+                t={t}
+                source={source}
+                disabled={locked}
+                onUnlock={() => {
+                  manager.setError("");
+                  setView({ kind: "unlock", source });
+                }}
+                onLock={() => void managerAction(() => api().lock(source.name))}
+                onToggle={(enabled) =>
+                  void managerAction(() => api().setSource(source.name, enabled))
+                }
+              />
+            ))}
+          </ul>
+          <p className="note">{t("passwords.managersNote")}</p>
+          <FormError text={manager.error} testId="passwords-manager-error" />
+        </div>
       ) : null}
-    </>
+    </AccessSection>
   );
 }
 
@@ -261,11 +250,11 @@ function PasswordsBody(props: {
   t: T;
   load: Load;
   query: string;
+  returnTo?: VaultItem;
   setQuery: (value: string) => void;
   locked: boolean;
   onRetry: () => void;
-  onEdit: (item: VaultItem) => void;
-  onRemove: (item: VaultItem) => void;
+  onOpen: (item: VaultItem) => void;
 }) {
   const { t, load } = props;
   if (load.state === "loading") {
@@ -299,7 +288,14 @@ function PasswordsBody(props: {
       </div>
     );
   }
-  const shown = load.items.filter((item) => matchesQuery(item, props.query));
+  // Number same-site accounts before filtering so even identical masks stay distinct.
+  const counts = new Map<string, number>();
+  const shown = load.items.flatMap((item) => {
+    const site = siteOf(item.origin);
+    const position = (counts.get(site) ?? 0) + 1;
+    counts.set(site, position);
+    return matchesQuery(item, props.query) ? [{ item, site, position }] : [];
+  });
   return (
     <div className="access-list-wrap" data-testid="passwords-list">
       {load.items.length > 4 ? (
@@ -321,15 +317,17 @@ function PasswordsBody(props: {
         <p className="note">{t("passwords.noMatch")}</p>
       ) : (
         <ul className="access-list">
-          {shown.map((item) => (
+          {shown.map(({ item, site, position }) => (
             <ItemRow
               key={`${item.backend}:${item.id}`}
               t={t}
               item={item}
+              site={site}
+              position={site && (counts.get(site) ?? 0) > 1 ? position : undefined}
+              autoFocus={item === props.returnTo}
               sourceName={sourceName(load.sources, item.backend)}
               disabled={props.locked}
-              onEdit={() => props.onEdit(item)}
-              onRemove={() => props.onRemove(item)}
+              onOpen={() => props.onOpen(item)}
             />
           ))}
         </ul>
@@ -345,52 +343,142 @@ function sourceName(sources: VaultSource[], backend: string): string {
 function ItemRow(props: {
   t: T;
   item: VaultItem;
+  site: string;
+  position?: number;
+  autoFocus: boolean;
   sourceName: string;
   disabled: boolean;
-  onEdit: () => void;
-  onRemove: () => void;
+  onOpen: () => void;
 }) {
   const { t, item } = props;
-  const site = siteOf(item.origin);
-  const detail = [item.kind === "login" ? item.identifier : t(`passwords.kind.${item.kind}`), site]
+  const account = item.identifier.trim().toLowerCase();
+  // A manager may use the sign-in address as all or part of the display name.
+  const safe = (value: string) => (account && value.toLowerCase().includes(account) ? "" : value);
+  const site = safe(props.site);
+  const label = safe(item.label.trim());
+  const kind = t(`passwords.kind.${item.kind}`);
+  const title = site || label || kind;
+  const [name, domain] = item.identifier.trim().split("@");
+  const chars = [...name];
+  const masked = chars.length > 2 ? `${chars[0]}•••${chars.at(-1)}` : "•••";
+  const detail = [
+    label !== title && label !== item.origin && label,
+    item.kind !== "login" && kind !== title && kind,
+    account && (domain ? `${masked}@${domain}` : masked),
+    props.position && `#${props.position}`,
+    !isLocal(item) && fill(t("passwords.fromSource"), { name: props.sourceName }),
+    item.hasOtp && t("passwords.otpBadge"),
+  ]
     .filter(Boolean)
     .join(" · ");
-  const local = isLocal(item);
-  const items: MenuItem[] = [];
-  if (local && item.kind === "login") {
-    items.push({
-      label: t("passwords.edit"),
-      testId: `passwords-edit-${item.id}`,
-      onSelect: props.onEdit,
-    });
-  }
-  if (local) {
-    items.push({
-      label: t("passwords.remove"),
-      danger: true,
-      testId: `passwords-remove-${item.id}`,
-      onSelect: props.onRemove,
-    });
-  }
   return (
-    <IntegrationRow
-      testId={`passwords-item-${item.id}`}
-      mark={<LetterMark name={site.replace(/^www\./, "") || item.label} />}
-      title={item.label}
-      status={
-        local
-          ? undefined
-          : { tone: "neutral", label: fill(t("passwords.fromSource"), { name: props.sourceName }) }
-      }
-      tags={item.hasOtp ? <span className="access-tag">{t("passwords.otpBadge")}</span> : null}
-      detail={detail || undefined}
-      menu={{
-        label: fill(t("access.moreFor"), { name: item.label }),
-        testId: `passwords-more-${item.id}`,
-        disabled: props.disabled,
-        items,
-      }}
-    />
+    <li>
+      <button
+        type="button"
+        className="password-row"
+        autoFocus={props.autoFocus}
+        data-testid={`passwords-item-${item.id}`}
+        disabled={props.disabled}
+        onClick={props.onOpen}
+      >
+        <LetterMark name={title.replace(/^www\./, "")} />
+        <span>
+          <strong>{title}</strong>
+          {detail && <small>{detail}</small>}
+        </span>
+        <span aria-hidden="true">›</span>
+      </button>
+    </li>
+  );
+}
+
+function ItemDetail(props: {
+  t: T;
+  item: VaultItem;
+  sourceName: string;
+  onBack: () => void;
+  onEdit: () => void;
+  onRemove: () => Promise<void>;
+}) {
+  const { t, item, sourceName } = props;
+  const [confirming, setConfirming] = useState(false);
+  useOverlay("inline", true, props.onBack);
+  const detail = useRef<HTMLElement>(null);
+  useEffect(() => {
+    detail.current?.querySelector("button")?.focus();
+  }, []);
+  const local = isLocal(item);
+  return (
+    <section className="access-child" data-testid="passwords-detail" ref={detail}>
+      <AccessSubHead
+        title={t("passwords.details")}
+        backLabel={t("passwords.title")}
+        testId="passwords-detail-back"
+        onBack={props.onBack}
+      />
+      <dl className="password-facts">
+        <div>
+          <dt>{t("passwords.label")}</dt>
+          <dd>{item.label}</dd>
+        </div>
+        {item.origin && (
+          <div>
+            <dt>{t("passwords.site")}</dt>
+            <dd>{item.origin}</dd>
+          </div>
+        )}
+        {item.identifier && (
+          <div>
+            <dt>
+              {item.identifierType
+                ? t(`passwords.identifierType.${item.identifierType}`)
+                : t("nav.account")}
+            </dt>
+            <dd>{item.identifier}</dd>
+          </div>
+        )}
+        <div>
+          <dt>{t("passwords.source")}</dt>
+          <dd>{local ? sourceName : fill(t("passwords.readOnly"), { name: sourceName })}</dd>
+        </div>
+      </dl>
+      {item.hasOtp && <span className="access-tag">{t("passwords.otpBadge")}</span>}
+      {local && item.kind === "login" && (
+        <button
+          type="button"
+          className="quiet"
+          data-testid={`passwords-edit-${item.id}`}
+          onClick={props.onEdit}
+        >
+          {t("passwords.edit")}
+        </button>
+      )}
+      {local && (
+        <button
+          type="button"
+          className="quiet danger-text"
+          data-testid={`passwords-remove-${item.id}`}
+          onClick={() => setConfirming(true)}
+        >
+          {t("passwords.remove")}
+        </button>
+      )}
+      {confirming && (
+        <ConfirmDialog
+          title={fill(t("passwords.removeTitle"), { name: item.label })}
+          body={fill(t("passwords.removeBody"), { site: siteOf(item.origin) || item.label })}
+          confirmLabel={t("passwords.remove")}
+          cancelLabel={t("nav.cancel")}
+          pendingLabel={t("passwords.removing")}
+          slowText={t("passwords.removing")}
+          errorFallback={t("passwords.removeFailed")}
+          danger
+          testId="passwords-confirm-remove"
+          onCancel={() => setConfirming(false)}
+          onConfirm={props.onRemove}
+        />
+      )}
+    </section>
   );
 }
 
@@ -500,7 +588,7 @@ function LoginEditor(props: {
     >
       <AccessSubHead
         title={editing ? t("passwords.editTitle") : t("passwords.addTitle")}
-        backLabel={t("passwords.title")}
+        backLabel={t(editing ? "passwords.details" : "passwords.title")}
         testId="passwords-form-close"
         disabled={action.pending}
         onBack={cancel}

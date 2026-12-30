@@ -119,6 +119,10 @@ export function EditBotDialog(props: {
   /** A child screen of the Access tab (a login form, the app catalog) stands alone. */
   const [accessChild, setAccessChild] = useState(false);
   const childScreen = tab === "access" && accessChild;
+  const body = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (body.current && (tab !== "access" || childScreen)) body.current.scrollTop = 0;
+  }, [tab, childScreen]);
   const [settings, setSettings] = useState<BotSettings | null>(null);
   const [soul, setSoul] = useState("");
   const [savedSoul, setSavedSoul] = useState("");
@@ -358,7 +362,7 @@ export function EditBotDialog(props: {
 
   const form = (
     <div className="edit-sheet">
-      <header className="edit-head">
+      <header className="edit-head" hidden={props.embedded && childScreen}>
         {props.embedded ? (
           <button
             type="button"
@@ -418,7 +422,7 @@ export function EditBotDialog(props: {
           <PendingNote show={phase === "saving" && slow} text={t("pending.slowDeleteBot")} />
         </div>
       ) : (
-        <div className="edit-body">
+        <div className="edit-body" ref={body}>
           <fieldset className="plain" disabled={phase === "saving"}>
             <div className="edit-tabs" role="tablist" hidden={childScreen}>
               <button
@@ -542,6 +546,7 @@ export function EditBotDialog(props: {
                         }}
                       />
                     </label>
+                    <h3>{t("bot.color")}</h3>
                     <ColorSwatches
                       value={color}
                       label={t("bot.color")}
@@ -623,7 +628,7 @@ export function EditBotDialog(props: {
                   </>
                 ) : null}
                 {tab === "tools" ? (
-                  <div data-testid="settings-tools-panel">
+                  <div className="edit-tools" data-testid="settings-tools-panel">
                     {!settings ? <p className="note">{t("bot.modelLoading")}</p> : null}
                     {manyTools ? (
                       <label>
@@ -784,6 +789,7 @@ export function EditBotDialog(props: {
                               className={skill.enabled ? "switch on" : "switch"}
                               role="switch"
                               aria-checked={skill.enabled}
+                              aria-label={skill.name}
                               data-testid={`skill-${skill.name}`}
                               onClick={() => {
                                 const enabled = !skill.enabled;
@@ -807,9 +813,9 @@ export function EditBotDialog(props: {
                   </div>
                 ) : null}
                 {tab === "soul" ? (
-                  <div data-testid="settings-soul-panel">
+                  <div className="edit-soul" data-testid="settings-soul-panel">
                     <div className="model-field" data-testid="profile-model">
-                      <span>{t("bot.model")}</span>
+                      <h3>{t("bot.model")}</h3>
                       <button
                         type="button"
                         className="model-field-button"
@@ -860,7 +866,7 @@ export function EditBotDialog(props: {
                       ) : null}
                     </div>
                     <label>
-                      {t("bot.soul")}
+                      <strong>{t("bot.soul")}</strong>
                       <textarea
                         className="soul-input"
                         data-testid="soul-input"
@@ -958,6 +964,7 @@ export function EditBotDialog(props: {
               }
               data-testid="edit-save-mode"
               data-mode={mode.kind}
+              aria-live="polite"
             >
               {mode.kind === "form"
                 ? t("bot.saveForm")

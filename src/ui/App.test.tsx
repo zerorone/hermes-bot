@@ -700,15 +700,15 @@ describe("App against the mock gateway", () => {
     await demoSignIn();
     await click(byLabel("Settings"));
     await waitFor(() => find("settings") !== null, "the settings dialog");
-    // Settings opens on its list of sections; the account opens in place.
+    expect(find("settings-general")).not.toBeNull();
     expect(find("settings-server")).toBeNull();
     expect(get("settings-open-account").textContent).toContain("demo@");
     await click(get("settings-open-account"));
     expect((get("settings-server") as HTMLInputElement).value).toBe(ORIGIN);
     expect((get("settings-username") as HTMLInputElement).value).toBe("demo");
-    await click(get("settings-back"));
+    await click(get("settings-open-general"));
     expect(find("settings-server")).toBeNull();
-    expect(find("settings-open-general")).not.toBeNull();
+    expect(find("settings-general")).not.toBeNull();
     await click(get("settings-close"));
     expect(find("settings")).toBeNull();
   });
@@ -940,9 +940,9 @@ describe("App against the mock gateway", () => {
     expect(get("about-notes").getAttribute("href")).toBe(
       `https://github.com/ID42Studio/hermes-bot/releases/tag/v${__APP_VERSION__}`,
     );
-    // About opens as a section of Settings, with a way back to the list.
+    expect(get("settings-about").getAttribute("aria-current")).toBe("page");
     expect(document.getElementById("settings-title")?.textContent).toBe("About");
-    await click(get("settings-back"));
+    await click(get("settings-open-general"));
     expect(find("about")).toBeNull();
     expect(find("settings-about")?.textContent).toContain(`Version ${__APP_VERSION__}`);
     await click(get("settings-about"));
