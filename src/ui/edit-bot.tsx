@@ -959,9 +959,7 @@ export function EditBotDialog(props: {
         ) : (
           <>
             <p
-              className={
-                mode.kind === "instant" && !mode.pending.length ? "footer-note ok" : "footer-note"
-              }
+              className={mode.kind === "instant" && !unsaved ? "footer-note ok" : "footer-note"}
               data-testid="edit-save-mode"
               data-mode={mode.kind}
               aria-live="polite"
@@ -974,6 +972,7 @@ export function EditBotDialog(props: {
                       mode.pending.map((key) => t(TAB_LABEL[key])).join(", "),
                     )
                   : t("bot.saveInstant")}
+              {keyDraft ? ` ${t("bot.keyDraft")}` : null}
             </p>
             <button
               type="button"

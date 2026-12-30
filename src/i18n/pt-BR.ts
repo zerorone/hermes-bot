@@ -686,8 +686,11 @@ export const ptBR = {
   "bot.keepEditing": "Continuar editando",
   "bot.unsaved": "Alterações não salvas",
   "bot.saveForm": "As alterações desta aba valem quando você salvar.",
-  "bot.saveInstant": "Esta aba salva cada alteração na hora.",
-  "bot.savePending": "Esta aba salva na hora. Falta salvar: {tabs}.",
+  "bot.saveInstant":
+    "Os interruptores têm efeito imediato. Envie cada formulário pelo próprio botão.",
+  "bot.savePending":
+    "Os interruptores têm efeito imediato. Envie cada formulário pelo próprio botão. Falta salvar {tabs}.",
+  "bot.keyDraft": "Chave do provedor não salva. Clique em “Salvar chave” em Ferramentas.",
   "history.deleteConfirm": "Apagar esta conversa? Não dá para desfazer.",
   "settings.preferences": "Preferências",
   "settings.groupApp": "Preferências do app",
@@ -972,7 +975,6 @@ export const ptBR = {
   "about.copyHint":
     "Cole os detalhes ao relatar um problema. Eles não incluem o endereço do servidor.",
   "about.legal": "© ID42 Studio · software livre",
-  "settings.about": "Sobre",
   "tray.about": "Sobre o Hermes Bot",
   "avatar.label.idle": "Disponível",
   "avatar.label.working": "Trabalhando",

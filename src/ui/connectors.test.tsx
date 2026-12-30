@@ -132,9 +132,11 @@ describe("Connectors", () => {
     const calendar = get("connectors-app-google_calendar").textContent ?? "";
     expect(calendar).toContain("The Google Calendar sign-in expired. Sign in again.");
     expect(calendar).not.toContain("The Google sign-in expired.");
-    // The Access tab saves each change at once: the footer says so, with no Save.
+    // Switches apply immediately. Each form has its own submit button.
     expect(get("edit-save-mode").dataset.mode).toBe("instant");
-    expect(get("edit-save-mode").textContent).toBe("This tab saves each change right away.");
+    expect(get("edit-save-mode").textContent).toBe(
+      "Switches apply immediately. Submit each form with its own button.",
+    );
     expect(find("save-bot")).toBeNull();
     // Slack is turned off for this bot, so it shows with a way back on.
     expect(get("connectors-state-slack").textContent).toBe("Off");

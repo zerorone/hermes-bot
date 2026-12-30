@@ -4,8 +4,10 @@
  */
 import { act } from "react";
 import { createRoot, type Root as ReactRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startMock } from "../../mock/gateway.mjs";
+import { translate } from "../i18n";
+import { BotAccess } from "./bot-access";
 import { Root } from "./root";
 import { installOverlayEscape, resetOverlayState } from "./overlays";
 import { carryPreviewSignIn } from "../gateways";
@@ -73,6 +75,60 @@ async function openPasswords() {
 
 const accessText = () => find("settings-access-panel")?.textContent ?? "";
 
+it("keeps a login draft when the gateway label arrives and clears it on disconnect or bot change", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const request = vi.fn().mockResolvedValue({});
+  const unused = vi.fn();
+  const render = (gatewayName: string, connected = true, profile = "default") =>
+    act(async () =>
+      root.render(
+        <BotAccess
+          t={(key) => translate("en", key)}
+          profile={profile}
+          botName={profile}
+          access={{ request, connected, gatewayName }}
+          keys={{ list: async () => ({ rows: [], names: [] }), save: unused, remove: unused }}
+          mcp={{
+            list: unused,
+            toggle: unused,
+            test: unused,
+            add: unused,
+            remove: unused,
+            startAuth: unused,
+            readAuth: unused,
+            cancelAuth: unused,
+          }}
+          servers={null}
+          onServers={unused}
+        />,
+      ),
+    );
+  try {
+    await render("host.example");
+    await click(get("passwords-add"));
+    await type("passwords-label", "Draft");
+    await render("Home");
+    expect((find("passwords-label") as HTMLInputElement | null)?.value).toBe("Draft");
+    expect(get("passwords-form").textContent).toContain("Home");
+    expect(request.mock.calls.filter(([method]) => method === "vault.list")).toHaveLength(1);
+    await render("Home", false);
+    expect(find("passwords-form")).toBeNull();
+    expect(find("passwords-offline")).not.toBeNull();
+    await render("Home");
+    await click(get("passwords-add"));
+    expect((get("passwords-label") as HTMLInputElement).value).toBe("");
+    await type("passwords-label", "Another draft");
+    await render("Home", true, "other");
+    expect(find("passwords-form")).toBeNull();
+    expect(find("passwords-list")).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 describe("Passwords & Logins", () => {
   let mock: Awaited<ReturnType<typeof startMock>>;
   let root: ReactRoot;
@@ -118,15 +174,28 @@ describe("Passwords & Logins", () => {
     await openPasswords();
     expect(get("settings-profile").textContent).toBe("资料");
     expect(get("settings-access").textContent).toBe("访问权限");
-    expect(get("edit-save-mode").textContent).toContain("立即生效");
+    expect(get("edit-save-mode").textContent).toContain("开关立即生效");
+    expect(get("edit-save-mode").textContent).toContain("表单");
     await click(get("settings-profile"));
     await type("edit-bot-description", "My draft");
     expect(get("edit-save-mode").textContent).toContain("保存后生效");
     await click(get("settings-tools"));
     expect(get("edit-save-mode").textContent).toContain("资料尚未保存");
+    await waitFor(() => !!find("toolset-providers-web"), "the web action");
+    await click(get("toolset-providers-web"));
+    await waitFor(() => !!find("provider-key-BRAVE_API_KEY"), "the provider key form");
+    await type("provider-key-BRAVE_API_KEY", "draft");
+    expect(get("edit-save-mode").textContent).toContain("保存密钥");
+    expect(get("edit-save-mode").textContent).toContain("资料尚未保存");
     await click(get("panel-back"));
     expect(get("confirm-discard").textContent).toContain("资料");
+    expect(get("confirm-discard").textContent).toContain("密钥尚未保存");
     await click(get("keep-editing"));
+    await waitFor(() => !!find("provider-save-web-Brave Search"), "the provider save button");
+    await click(get("provider-save-web-Brave Search"));
+    await waitFor(() => !!find("provider-key-set-BRAVE_API_KEY"), "the saved provider key");
+    expect(get("edit-save-mode").textContent).not.toContain("保存密钥");
+    expect(get("edit-save-mode").textContent).toContain("资料尚未保存");
     await click(get("settings-profile"));
     expect((get("edit-bot-description") as HTMLTextAreaElement).value).toBe("My draft");
   });
@@ -157,11 +226,48 @@ describe("Passwords & Logins", () => {
     await click(get("passwords-form-close"));
     await click(get("passwords-remove-vault_github"));
     await click(get("passwords-confirm-remove").querySelector("button[type=button]")!);
+    expect(find("passwords-confirm-remove")).toBeNull();
     expect(find("passwords-detail")).not.toBeNull();
     await click(get("passwords-detail-back"));
     expect(listText()).toContain("github.com");
     expect(document.activeElement).toBe(get("passwords-item-vault_github"));
     expect(calls()).toEqual(before);
+  });
+
+  it("masks usernames starting with @ and short names even with a malformed origin", async () => {
+    const item = mock.state.vault.default[1];
+    item.identifier = "@alice";
+    item.label = "Work @ALICE";
+    mock.state.vault.default.push({ ...item, id: "malformed", origin: "@alice" });
+    mock.state.vault.default.push({
+      ...item,
+      id: "short",
+      identifier: "xy",
+      origin: "@xy",
+      label: "XY",
+    });
+    await openPasswords();
+    await waitFor(() => !!find("passwords-item-short"), "the saved logins");
+    expect(listText().toLowerCase()).not.toContain("alice");
+    expect(get("passwords-item-short").textContent?.toLowerCase()).not.toContain("xy");
+    expect(get("passwords-item-short").textContent).toContain("•••");
+  });
+
+  it("keeps distinct hosts containing the username but hides labels that repeat it", async () => {
+    const item = mock.state.vault.default[1];
+    item.identifier = "dev";
+    item.label = "Work DEV";
+    item.origin = "https://dev.example.com";
+    mock.state.vault.default.push({ ...item, id: "other", origin: "https://dev.example.org" });
+    await openPasswords();
+    await waitFor(() => !!find("passwords-item-other"), "both sites");
+    expect(get("passwords-item-vault_mercado").querySelector("strong")?.textContent).toBe(
+      "dev.example.com",
+    );
+    expect(get("passwords-item-other").querySelector("strong")?.textContent).toBe(
+      "dev.example.org",
+    );
+    expect(listText()).not.toContain("Work DEV");
   });
 
   it("distinguishes same-site accounts with overlapping masks and keeps the search on Back", async () => {

@@ -682,8 +682,10 @@ export const en = {
   "bot.keepEditing": "Keep editing",
   "bot.unsaved": "Unsaved changes",
   "bot.saveForm": "Changes on this tab apply when you save.",
-  "bot.saveInstant": "This tab saves each change right away.",
-  "bot.savePending": "This tab saves right away. Still to save: {tabs}.",
+  "bot.saveInstant": "Switches apply immediately. Submit each form with its own button.",
+  "bot.savePending":
+    "Switches apply immediately. Submit each form with its own button. Unsaved changes in {tabs}.",
+  "bot.keyDraft": "Provider key unsaved. Select “Save key” in Tools.",
   "history.deleteConfirm": "Delete this chat? This cannot be undone.",
   "settings.preferences": "Preferences",
   "settings.groupApp": "App preferences",
@@ -965,7 +967,6 @@ export const en = {
   "about.copyHint":
     "Paste the details when you report a problem. They leave out the server address.",
   "about.legal": "© ID42 Studio · free software",
-  "settings.about": "About",
   "tray.about": "About Hermes Bot",
   "avatar.label.idle": "Available",
   "avatar.label.working": "Working",

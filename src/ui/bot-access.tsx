@@ -140,7 +140,7 @@ export function BotAccess(props: {
         hidden={!shows("passwords")}
       >
         <PasswordsSection
-          key={`${props.profile}:${access.gatewayName}:${access.connected}`}
+          key={`${props.profile}:${access.connected}`}
           t={t}
           request={access.request}
           connected={access.connected}

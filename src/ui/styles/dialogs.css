@@ -689,6 +689,11 @@ button.quiet.danger-text {
   font-size: var(--fs-sm);
   text-align: center;
 }
+/* Keep Settings and subsequent confirmations above the phone panel and below secure prompts. */
+.modal.settings-modal,
+.settings-modal ~ .modal:not(.secure-modal) {
+  z-index: 110;
+}
 /* Only the navigation and active page scroll. Keep the heading and actions visible. */
 .modal.settings-modal > form {
   display: grid;

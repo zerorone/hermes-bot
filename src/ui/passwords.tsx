@@ -11,6 +11,7 @@ import {
   managerSources,
   managerState,
   matchesQuery,
+  normalizeOrigin,
   siteOf,
   vaultApi,
   type IdentifierType,
@@ -291,7 +292,8 @@ function PasswordsBody(props: {
   // Number same-site accounts before filtering so even identical masks stay distinct.
   const counts = new Map<string, number>();
   const shown = load.items.flatMap((item) => {
-    const site = siteOf(item.origin);
+    // URL parsing would turn a stray "@alice" into the host "alice".
+    const site = item.origin.includes("@") ? "" : siteOf(normalizeOrigin(item.origin));
     const position = (counts.get(site) ?? 0) + 1;
     counts.set(site, position);
     return matchesQuery(item, props.query) ? [{ item, site, position }] : [];
@@ -351,20 +353,22 @@ function ItemRow(props: {
   onOpen: () => void;
 }) {
   const { t, item } = props;
-  const account = item.identifier.trim().toLowerCase();
+  const account = item.identifier.trim();
+  const folded = account.toLowerCase();
   // A manager may use the sign-in address as all or part of the display name.
-  const safe = (value: string) => (account && value.toLowerCase().includes(account) ? "" : value);
-  const site = safe(props.site);
-  const label = safe(item.label.trim());
+  const label =
+    item.label === item.origin || (account && item.label.toLowerCase().includes(folded))
+      ? ""
+      : item.label.trim();
+  const site = props.site.toLowerCase() === folded ? "" : props.site;
   const kind = t(`passwords.kind.${item.kind}`);
   const title = site || label || kind;
-  const [name, domain] = item.identifier.trim().split("@");
-  const chars = [...name];
+  const chars = [...account];
   const masked = chars.length > 2 ? `${chars[0]}•••${chars.at(-1)}` : "•••";
   const detail = [
-    label !== title && label !== item.origin && label,
+    label !== title && label,
     item.kind !== "login" && kind !== title && kind,
-    account && (domain ? `${masked}@${domain}` : masked),
+    account && masked,
     props.position && `#${props.position}`,
     !isLocal(item) && fill(t("passwords.fromSource"), { name: props.sourceName }),
     item.hasOtp && t("passwords.otpBadge"),
