@@ -48,7 +48,7 @@ import { Onboarding } from "./onboarding";
 import { Sidebar } from "./sidebar";
 import { RoomActions } from "./room-actions";
 import { RoomTranscript, Transcript } from "./transcript";
-import { ConfirmDialog, NewBotDialog, NewRoomDialog } from "./dialogs";
+import { ConfirmDialog, NewBotDialog } from "./dialogs";
 import { Settings } from "./settings";
 import type { SettingsSection } from "./settings-sections";
 import { UpdateConfirmDialog } from "./update-card";
@@ -158,10 +158,6 @@ export function App() {
   useEffect(() => {
     setQuote(null);
   }, [viewKey, chat.phase, chat.selectedRecordId]);
-  useEffect(() => {
-    if (chat.selectedRecordId) chat.setDrawerOpen(false);
-  }, [chat.selectedRecordId]);
-  const [roomDialog, setRoomDialog] = useState(false);
   const activeProfile = chat.profiles.find((profile) => profile.name === chat.profile);
   const disconnected = chat.status !== "open" && chat.status !== "idle";
   const [notifyOn, setNotifyOn] = useState(readNotifyEnabled);
@@ -593,7 +589,7 @@ export function App() {
             void chat.selectProfile(profile.name).then(() => openSettings());
           }}
           onNewBot={() => setBotDialog(true)}
-          onNewRoom={() => setRoomDialog(true)}
+          onCreateRoom={chat.createRoom}
           onSettings={() => openAppSettings()}
           onAbout={() => openAppSettings("about")}
           onLogout={() => chat.logout()}
@@ -1059,17 +1055,6 @@ export function App() {
             onCreate={async (input) => {
               await chat.createBot(input);
               setBotDialog(false);
-            }}
-          />
-        ) : null}
-        {roomDialog ? (
-          <NewRoomDialog
-            t={t}
-            profiles={chat.profiles}
-            onClose={() => setRoomDialog(false)}
-            onCreate={async (name, members) => {
-              await chat.createRoom(name, members);
-              setRoomDialog(false);
             }}
           />
         ) : null}

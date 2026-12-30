@@ -46,7 +46,7 @@ function props(overrides: Partial<ComponentProps<typeof Sidebar>>) {
     onRoom: noop,
     onEditBot: noop,
     onNewBot: noop,
-    onNewRoom: noop,
+    onCreateRoom: async () => undefined,
     onSettings: noop,
     onAbout: noop,
     onLogout: noop,
@@ -79,6 +79,53 @@ describe("saved connections in the account menu", () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it.each(["connected", "roomsEnabled"] as const)(
+    "forgets the room list and confirmation when %s becomes false",
+    async (flag) => {
+      const onDisbandRoom = vi.fn();
+      const render = (available: boolean) =>
+        act(async () =>
+          root.render(
+            <Sidebar
+              {...props({
+                roomsEnabled: true,
+                rooms: [{ room_id: "plan", name: "Planning", members: [] }],
+                roomPreviews: { plan: { speaker: "Ada", text: "Hi", unread: true } },
+                onDisbandRoom,
+                [flag]: available,
+              })}
+            />,
+          ),
+        );
+      const click = (id: string) => act(async () => find(id)!.click());
+      await render(true);
+      const history = find("history");
+      for (const dialog of ["list", "new", "disband"]) {
+        await click("account-menu");
+        await click("account-rooms");
+        expect(find("room-plan")!.querySelector(".unread-dot")).not.toBeNull();
+        if (dialog === "new") {
+          await click("new-room");
+          expect(find("new-room-form")).not.toBeNull();
+        }
+        if (dialog === "disband") {
+          await click("room-more-plan");
+          await click("room-disband-plan");
+          expect(find("confirm-disband-sidebar")).not.toBeNull();
+        }
+        await render(false);
+        expect(host.querySelector(".modal")).toBeNull();
+        await click("account-menu");
+        expect(find("account-rooms")).toBeNull();
+        await click("account-menu");
+        await render(true);
+        expect(host.querySelector(".modal")).toBeNull();
+        expect(find("history")).toBe(history);
+        expect(onDisbandRoom).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("offers the other connections, a new one, and names the active one", async () => {
     const onSwitchConnection = vi.fn();

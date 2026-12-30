@@ -263,7 +263,7 @@
     max-width: 56px !important;
   }
   /* Same painted size as a bot shape: the path fills 24/32 of the 56px stage. */
-  .sidebar .room-mark {
+  .rooms-list .room-mark {
     width: 42px;
     height: 42px;
     margin: 0 7px;
@@ -382,7 +382,7 @@ html.phone-app .sidebar .bots button > span.avatar-stage {
   min-width: 56px !important;
   max-width: 56px !important;
 }
-html.phone-app .sidebar .room-mark {
+html.phone-app .rooms-list .room-mark {
   width: 42px;
   height: 42px;
   margin: 0 7px;

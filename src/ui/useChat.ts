@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { addWaiting, removeWaiting, type Waiting } from "../chat/attention";
 import { openBotChat } from "../bots/bot-chat";
 import { listProfiles, sameProfileRows } from "../bots/create";
@@ -245,7 +245,6 @@ export function useChat() {
   const [profile, setProfile] = useState("default");
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [surface, setSurface] = useState<Surface>("bot");
-  const [roomsEnabledFlag, setRoomsEnabledFlag] = useState(false);
   const [roomsSupport, setRoomsSupport] = useState(() => roomSupport([]));
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [roomId, setRoomId] = useState<string | null>(null);
@@ -275,7 +274,14 @@ export function useChat() {
   // a cold start: the app had been closed, so this context did not. Returning
   // to a page that is still alive keeps whatever screen was showing. Resume and
   // visibility do not read this again, and it is not stored.
-  const [drawerOpen, setDrawerOpen] = useState(() => phoneApp());
+  // 每次打开拥有独立身份，新建完成只可收起发起它的那次抽屉。
+  const [drawer, setDrawer] = useState(() => (phoneApp() ? Symbol() : null));
+  const setDrawerOpen = useCallback((next: SetStateAction<boolean>) => {
+    setDrawer((current) => {
+      const open = typeof next === "function" ? next(current !== null) : next;
+      return open ? (current ?? Symbol()) : null;
+    });
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [debugEnabled, setDebugEnabled] = useState(readDebugFlag);
   const [debugPath, setDebugPath] = useState("");
@@ -897,6 +903,7 @@ export function useChat() {
   );
 
   const { openStoredSession, ...history } = useSessionHistory({
+    onCreated: () => setDrawer((current) => (current === drawer ? null : current)),
     clientRef,
     profileRef,
     surfaceRef,
@@ -952,16 +959,13 @@ export function useChat() {
         const caps = await client.request<{ methods?: string[] }>("groups.capabilities", {});
         const support = roomSupport(caps.methods);
         setRoomsSupport(support);
-        const enabled = support.enabled;
-        setRoomsEnabledFlag(enabled);
-        if (enabled) {
+        if (support.enabled) {
           const listed = await refreshRoomList(client);
           void refreshRoomPreviews(client, listed).then(() => settleNews("rooms"));
         } else setRooms([]);
       } catch (error) {
         logRequestFailure("groups.capabilities", error);
         setRoomsSupport(roomSupport([]));
-        setRoomsEnabledFlag(false);
         setRooms([]);
       }
     },
@@ -1794,7 +1798,7 @@ export function useChat() {
     sessionId,
     sessionListEpoch,
     surface,
-    roomsEnabled: roomsEnabledFlag,
+    roomsEnabled: roomsSupport.enabled,
     roomsSupport,
     rooms,
     roomId,
@@ -1824,7 +1828,7 @@ export function useChat() {
     streaming,
     working,
     workingBots: workingBotNames(working),
-    drawerOpen,
+    drawerOpen: drawer !== null,
     setDrawerOpen,
     settingsOpen,
     setSettingsOpen,

@@ -1416,15 +1416,19 @@ describe("useChat against the mock gateway", () => {
 
   it.each([undefined, "live-first"])("creates a record with live handle %j", async (live) => {
     await signIn();
+    await run((chat) => chat.setDrawerOpen(true));
     const start = mock.state.calls.length;
     await withLiveHandle(live, (chat) => chat.startConversation("Trip draft"));
+    expect(chat().drawerOpen).toBe(false);
     const rows = await run((chat) => chat.loadHistory(""));
     const stored = rows.find((row) => row.title === "Trip draft")!.id;
     expect(chat().storedTitle).toBe("Trip draft");
     expect(chat().sessionId).toBe(live ?? stored);
     // As above, the mock records the distinct handle but only accepts its own id.
     expect(await run((chat) => chat.send("first"))).toBe(!live);
+    await run((chat) => chat.setDrawerOpen(true));
     await dropAndReconnect();
+    expect(chat().drawerOpen).toBe(true);
     expect(chat().sessionId).toBe(stored);
     expect(chat().storedTitle).toBe("Trip draft");
     const calls = mock.state.calls.slice(start);

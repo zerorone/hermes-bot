@@ -29,7 +29,7 @@ import { canDeleteProfile } from "../bots/edit-dialog";
 import { PendingBox, type Attention } from "./attention-ui";
 import type { ProfileRow } from "./useChat";
 import { colorFor, labelFor, roomSubtitle, Wing, hostOf } from "./app-shared";
-import { ConfirmDialog } from "./dialogs";
+import { ConfirmDialog, NewRoomDialog } from "./dialogs";
 import { UpdateCard } from "./update-card";
 import type { Updater } from "./useUpdater";
 
@@ -105,7 +105,7 @@ export function Sidebar(props: {
   onRoom: (id: string) => void;
   onEditBot: (profile: ProfileRow) => void;
   onNewBot: () => void;
-  onNewRoom: () => void;
+  onCreateRoom: (name: string, members: string[]) => Promise<void>;
   onSettings: () => void;
   onAbout: () => void;
   onLogout: () => Promise<void> | void;
@@ -134,8 +134,11 @@ export function Sidebar(props: {
   onDisbandRoom: (id: string) => Promise<void>;
 }) {
   const [confirmLogout, setConfirmLogout] = useState(false);
-  const [roomsOpen, setRoomsOpen] = useState(false);
-  const [disbandId, setDisbandId] = useState<string | null>(null);
+  const roomsAvailable = props.connected && props.roomsEnabled;
+  const [roomDialog, setRoomDialog] = useState<
+    { kind: "list" | "new" } | { kind: "disband"; id: string } | null
+  >(null);
+  if (!roomsAvailable && roomDialog) setRoomDialog(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [groupFor, setGroupFor] = useState<ProfileRow | null>(null);
   const [deleteFor, setDeleteFor] = useState<ProfileRow | null>(null);
@@ -176,8 +179,9 @@ export function Sidebar(props: {
       (id) => props.rooms.find((room) => room.room_id === id)?.name ?? id,
     ),
   ];
+  const closeRooms = () => setRoomDialog((current) => (current === roomDialog ? null : current));
   const openRoom = (id: string) => {
-    setRoomsOpen(false);
+    closeRooms();
     props.onRoom(id);
   };
   const navigation = (
@@ -462,12 +466,12 @@ export function Sidebar(props: {
                   !(props.onNewConnection && savedConnections.length > 0),
                 onSelect: props.onSettings,
               },
-              ...(props.roomsEnabled
+              ...(roomsAvailable
                 ? [
                     {
                       label: props.t("nav.rooms"),
                       testId: "account-rooms",
-                      onSelect: () => setRoomsOpen(true),
+                      onSelect: () => setRoomDialog({ kind: "list" }),
                     },
                   ]
                 : []),
@@ -542,23 +546,20 @@ export function Sidebar(props: {
   return (
     <>
       {navigation}
-      {props.roomsEnabled && roomsOpen ? (
-        <Modal label={props.t("nav.rooms")} onClose={() => setRoomsOpen(false)}>
+      {roomDialog?.kind === "list" ? (
+        <Modal label={props.t("nav.rooms")} onClose={closeRooms}>
           <form className="rooms-list">
             <ModalHead
               title={props.t("nav.rooms")}
               closeLabel={props.t("nav.close")}
               closeTestId="rooms-close"
-              onClose={() => setRoomsOpen(false)}
+              onClose={closeRooms}
             >
               <button
                 className="quiet"
                 type="button"
                 data-testid="new-room"
-                onClick={() => {
-                  setRoomsOpen(false);
-                  props.onNewRoom();
-                }}
+                onClick={() => setRoomDialog({ kind: "new" })}
               >
                 {props.t("nav.newRoom")}
               </button>
@@ -604,10 +605,7 @@ export function Sidebar(props: {
                         testId: `room-disband-${room.room_id}`,
                         danger: true,
                         separated: true,
-                        onSelect: () => {
-                          setRoomsOpen(false);
-                          setDisbandId(room.room_id);
-                        },
+                        onSelect: () => setRoomDialog({ kind: "disband", id: room.room_id }),
                       },
                     ]}
                   />
@@ -617,7 +615,18 @@ export function Sidebar(props: {
           </form>
         </Modal>
       ) : null}
-      {disbandId ? (
+      {roomDialog?.kind === "new" ? (
+        <NewRoomDialog
+          t={props.t}
+          profiles={props.profiles}
+          onClose={closeRooms}
+          onCreate={async (name, members) => {
+            await props.onCreateRoom(name, members);
+            closeRooms();
+          }}
+        />
+      ) : null}
+      {roomDialog?.kind === "disband" ? (
         <ConfirmDialog
           title={props.t("room.disbandConfirm")}
           body={props.t("room.disbandBody")}
@@ -628,10 +637,10 @@ export function Sidebar(props: {
           pendingLabel={props.t("pending.disbanding")}
           slowText={props.t("pending.slowDisbandRoom")}
           errorFallback={props.t("error.http")}
-          onCancel={() => setDisbandId(null)}
+          onCancel={closeRooms}
           onConfirm={async () => {
-            await props.onDisbandRoom(disbandId);
-            setDisbandId(null);
+            await props.onDisbandRoom(roomDialog.id);
+            closeRooms();
           }}
         />
       ) : null}

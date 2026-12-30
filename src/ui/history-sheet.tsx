@@ -44,7 +44,6 @@ function ProfileHistory(props: HistorySheetProps) {
   const [renameId, setRenameId] = useState<string | null>(null);
   const [rename, setRename] = useState("");
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [loadTick, setLoadTick] = useState(0);
   const [loading, setLoading] = useState(connected);
   const action = usePendingAction();
   const setLoadError = action.setError;
@@ -54,50 +53,47 @@ function ProfileHistory(props: HistorySheetProps) {
   const showEmpty =
     !loading && !action.error && ordered.active.length === 0 && ordered.archived.length === 0;
   const [moreChats, setMoreChats] = useState(false);
-  const generation = useRef(0);
+  const request = useRef<{ listEpoch: number; activeId?: string | null } | null>(null);
   const queryRef = useRef(query);
-  const rowsRef = useRef(rows);
-  /** One follow-up load per profile and active id, so a missing id cannot loop. */
-  const followedActive = useRef<string | null>(null);
   queryRef.current = query;
-  rowsRef.current = rows;
 
   const reload = (next = queryRef.current) => {
-    const id = ++generation.current;
+    const owner = { listEpoch, activeId: props.activeId };
+    request.current = owner;
     setLoading(true);
     void props
       .onLoad(next)
       .then((loaded) => {
-        if (id !== generation.current) return;
+        if (request.current !== owner) return;
         setRows(loaded);
         setLoadError("");
         setLoading(false);
-        setLoadTick((tick) => tick + 1);
       })
       .catch((failure: unknown) => {
-        if (id !== generation.current) return;
+        if (request.current !== owner) return;
         setLoadError(modalErrorText(failure, t));
         setLoading(false);
       });
   };
 
   useEffect(() => {
-    if (connected) reload("");
-    else setLoading(false);
     return () => {
-      generation.current += 1;
+      request.current = null;
     };
-  }, [connected, listEpoch]);
+  }, []);
 
   useEffect(() => {
-    if (!connected) return;
     const active = props.activeId;
-    if (!active || (!loadTick && !action.error)) return;
-    if (rowsRef.current.some((row) => row.id === active)) return;
-    if (followedActive.current === active) return;
-    followedActive.current = active;
-    reload();
-  }, [props.activeId, connected, loadTick]);
+    if (!connected) {
+      request.current = null;
+      setLoading(false);
+    } else if (request.current?.listEpoch !== listEpoch) {
+      reload("");
+    } else if (!loading && active && request.current.activeId !== active) {
+      // 等在途列表返回，只有请求发出后切到的记录仍缺失时才补拉。
+      if (!rows.some((row) => row.id === active)) reload();
+    }
+  }, [connected, listEpoch, props.activeId, loading]);
 
   const act = (work: Promise<void>, done?: () => void) => {
     if (busy) return;

@@ -79,6 +79,7 @@ export function useSessionQueue(
 }
 
 export interface SessionHistoryDeps {
+  onCreated: () => void;
   clientRef: RefObject<HermesClient | null>;
   profileRef: RefObject<string>;
   surfaceRef: RefObject<Surface>;
@@ -116,6 +117,7 @@ function requireSessionId(method: string, id?: string) {
  */
 export function useSessionHistory(deps: SessionHistoryDeps) {
   const {
+    onCreated,
     clientRef,
     profileRef,
     surfaceRef,
@@ -168,7 +170,7 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
   );
 
   const openStoredSession = useCallback(
-    async (row: HistoryRow) => {
+    async (row: HistoryRow, onOpened?: () => void) => {
       const client = clientRef.current;
       if (!client || surfaceRef.current !== "bot") return;
       const generation = invalidateSession();
@@ -182,10 +184,12 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
         });
         if (switchGen.current !== generation) return;
         installSession(requireSessionId("session.resume", snapshot.session_id), snapshot);
+        onOpened?.();
       } catch (error) {
         if (switchGen.current !== generation) return;
         setChatLookupFailed(true);
         setHistoryPending(false);
+        if (onOpened) throw error;
         noteAction("session.resume", error);
       }
     },
@@ -216,13 +220,15 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
       }
       if (!isCurrent()) return;
       const id = requireSessionId("session.create", createdSessionId(created));
-      if (!created.session_id) return openStoredSession({ id, title: label, botChat: false });
+      if (!created.session_id)
+        return openStoredSession({ id, title: label, botChat: false }, onCreated);
       // A failed create must leave an outstanding resume free to finish.
       switchGen.current++;
       selectHistory(deps, { id: created.stored_session_id || id, title: label, botChat: false });
       installSession(id, created);
+      onCreated();
     },
-    [installSession, openStoredSession],
+    [installSession, openStoredSession, onCreated],
   );
 
   return {

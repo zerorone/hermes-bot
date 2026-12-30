@@ -384,6 +384,15 @@ async function closePanel(cdp, sessionId) {
   await waitFor(cdp, sessionId, "!document.querySelector('[data-testid=side-panel]')");
 }
 
+async function closeSettings(cdp, sessionId) {
+  await evaluate(
+    cdp,
+    sessionId,
+    "document.querySelector('[data-testid=settings] [data-testid=settings-close]').click()",
+  );
+  await waitFor(cdp, sessionId, "!document.querySelector('[data-testid=settings]')");
+}
+
 async function openSidebarSession(cdp, sessionId, id) {
   await closePanel(cdp, sessionId);
   const row = `document.querySelector('[data-testid=sidebar] [data-testid=session-${id}] button')`;
@@ -1146,7 +1155,17 @@ try {
   await evaluate(
     cdp,
     sessionId,
-    "(async () => { document.querySelector('[data-testid=edit-bot-form] .choices button[type=button]').click(); await new Promise((done) => setTimeout(done, 80)); document.querySelector('[data-testid=discard-changes]')?.click(); })()",
+    "document.querySelector('[data-testid=edit-bot-dialog] [data-testid=panel-back]').click()",
+  );
+  await waitFor(
+    cdp,
+    sessionId,
+    "!document.querySelector('[data-testid=edit-bot-dialog]') || !!document.querySelector('[data-testid=discard-changes]')",
+  );
+  await evaluate(
+    cdp,
+    sessionId,
+    "document.querySelector('[data-testid=edit-bot-dialog] [data-testid=discard-changes]')?.click()",
   );
   await waitFor(cdp, sessionId, "!document.querySelector('[data-testid=edit-bot-dialog]')");
   await evaluate(cdp, sessionId, "document.querySelector('[aria-label=\"Settings\"]').click()");
@@ -1155,8 +1174,7 @@ try {
     sessionId,
     "document.body.innerText.includes('Settings') && document.body.innerText.includes('Language') && !document.body.innerText.includes('Mostrar detalhes das ferramentas') && !document.body.innerText.includes('Mostrar raciocínio')",
   );
-  await evaluate(cdp, sessionId, "document.querySelector('.modal button[type=button]').click()");
-  await waitFor(cdp, sessionId, "!document.body.innerText.includes('Save and reconnect')");
+  await closeSettings(cdp, sessionId);
   await evaluate(cdp, sessionId, "document.querySelector('[data-testid=account-menu]').click()");
   await waitFor(cdp, sessionId, "!!document.querySelector('[data-testid=account-rooms]')");
   await evaluate(cdp, sessionId, "document.querySelector('[data-testid=account-rooms]').click()");
@@ -1919,8 +1937,7 @@ try {
     sessionId,
     "document.body.innerText.includes('Idioma') && document.documentElement.lang === 'pt-BR'",
   );
-  await evaluate(cdp, sessionId, "document.querySelector('.modal button[type=button]').click()");
-  await waitFor(cdp, sessionId, "!document.body.innerText.includes('Salvar e reconectar')");
+  await closeSettings(cdp, sessionId);
   await shot(cdp, sessionId, new URL("../docs/screenshots/desktop-pt-chat.png", import.meta.url));
   await openPanel(cdp, sessionId, "bot");
   await waitFor(

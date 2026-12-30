@@ -482,38 +482,50 @@ describe("App against the mock gateway", () => {
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
   });
 
-  it("keeps the drawer on creation failure and enters the new conversation on retry", async () => {
-    await demoSignIn();
-    await click(get("menu"));
-    await waitFor(() => find("session-s-files") !== null, "the conversation list");
-    const request = vi
-      .spyOn(HermesClient.prototype, "request")
-      .mockRejectedValueOnce(new Error("Create failed"));
-    try {
+  it.each(["create", "resume"])(
+    "keeps the drawer on %s failure and enters the new conversation on retry",
+    async (step) => {
+      await demoSignIn();
+      await click(get("menu"));
+      await waitFor(() => find("session-s-files") !== null, "the conversation list");
+      const request = vi.spyOn(HermesClient.prototype, "request");
+      if (step === "resume") request.mockResolvedValueOnce({ stored_session_id: "new-record" });
+      request.mockRejectedValueOnce(new Error("Create failed"));
+      try {
+        await click(get("history-new"));
+        expect(request).toHaveBeenCalledWith(
+          "session.create",
+          expect.objectContaining({ profile: "default" }),
+        );
+        if (step === "resume") {
+          expect(request).toHaveBeenCalledWith("session.resume", {
+            profile: "default",
+            session_id: "new-record",
+          });
+        }
+        expect(get("history-new-error").textContent).toContain("Create failed");
+        expect(get("sidebar").classList.contains("open")).toBe(true);
+      } finally {
+        request.mockRestore();
+      }
       await click(get("history-new"));
-      expect(request).toHaveBeenCalledWith(
-        "session.create",
-        expect.objectContaining({ profile: "default" }),
+      await waitFor(
+        () => find("history-back") !== null && !get("sidebar").classList.contains("open"),
+        "the new conversation",
       );
-      expect(get("history-new-error").textContent).toContain("Create failed");
-      expect(get("sidebar").classList.contains("open")).toBe(true);
-    } finally {
-      request.mockRestore();
-    }
-    await click(get("history-new"));
-    await waitFor(() => find("history-back") !== null, "the new conversation");
-    expect(find("history-new-error")).toBeNull();
-    expect(get("sidebar").classList.contains("open")).toBe(false);
-    expect(host.querySelector(".topbar .titles span")?.textContent).toBe("New conversation");
-    await waitFor(
-      () => get("history-list").querySelector(".selected")?.textContent === "New conversation",
-      "the selected new row",
-    );
-  });
+      expect(find("history-new-error")).toBeNull();
+      expect(get("sidebar").classList.contains("open")).toBe(false);
+      expect(host.querySelector(".topbar .titles span")?.textContent).toBe("New conversation");
+      await waitFor(
+        () => get("history-list").querySelector(".selected")?.textContent === "New conversation",
+        "the selected new row",
+      );
+    },
+  );
 
-  it.each([true, false])(
-    "ignores a late creation after reselecting the bot (switch=%s)",
-    async (switchBot) => {
+  it.each(["switch", "reselect", "reopen"])(
+    "does not close a newer drawer on late creation after %s",
+    async (navigation) => {
       await demoSignIn();
       await openNotebookFiles();
       await waitFor(() => !(get("composer") as HTMLTextAreaElement).disabled, "the stored chat");
@@ -531,21 +543,30 @@ describe("App against the mock gateway", () => {
           "session.create",
           expect.objectContaining({ profile: "default" }),
         );
-        if (switchBot) {
+        if (navigation === "switch") {
           await click(get("bot-pesquisa"));
           await waitFor(() => find("session-s-viagem") !== null, "the other bot's history");
           expect(find("session-s-files")).toBeNull();
           await click(get("menu"));
         }
-        await click(get("bot-default"));
-        await waitFor(
-          () => find("session-s-bot-default")?.querySelector(".selected") != null,
-          "the original bot's history",
-        );
+        if (navigation === "reopen") {
+          await click(host.querySelector<HTMLButtonElement>(".shell > .scrim")!);
+          expect(get("sidebar").classList.contains("open")).toBe(false);
+        } else {
+          await click(get("bot-default"));
+          await waitFor(
+            () => find("session-s-bot-default")?.querySelector(".selected") != null,
+            "the original bot's history",
+          );
+        }
         await click(get("menu"));
         request.mockClear();
         await act(async () => finish());
         expect(get("sidebar").classList.contains("open")).toBe(true);
+        if (navigation === "reopen") {
+          expect(host.querySelector(".topbar .titles span")?.textContent).toBe("New conversation");
+          return;
+        }
         expect(find("history-back")).toBeNull();
         expect(request).not.toHaveBeenCalledWith(
           "session.list",
@@ -719,6 +740,17 @@ describe("App against the mock gateway", () => {
     await waitFor(() => find("room-room-planejamento") !== null, "the room list");
   }
 
+  async function enterPlanning() {
+    await openRooms();
+    await click(get("room-room-planejamento"));
+    await waitFor(() => find("room-log")?.querySelector(".bubble-who") != null, "the room reply");
+    const reply = get("room-log").querySelector(".assistant-wrap")!;
+    expect(reply.querySelector(".bubble-who")?.textContent).toContain("Hermes");
+    expect(reply.querySelector(".bubble.assistant")?.textContent).toContain(
+      "I can start with the scope.",
+    );
+  }
+
   it("keeps rooms in the account menu and opens a room without a history card", async () => {
     await demoSignIn();
     expect(find("room-room-planejamento")).toBeNull();
@@ -735,9 +767,7 @@ describe("App against the mock gateway", () => {
     expect(host.querySelectorAll(".modal")).toHaveLength(1);
     await click(confirm.querySelector<HTMLButtonElement>("button.quiet")!);
     expect(mock.state.calls.some((c) => c.method === "groups.disband")).toBe(false);
-    await openRooms();
-    await click(get("room-room-planejamento"));
-    await waitFor(() => find("room-log") !== null, "the room log");
+    await enterPlanning();
     expect(host.querySelector(".modal")).toBeNull();
     expect(find("history-sheet")).toBeNull();
     expect(host.querySelector(".topbar .titles strong")?.textContent).toBe("Planning");
@@ -758,6 +788,7 @@ describe("App against the mock gateway", () => {
     }
     await submit(form);
     await waitFor(() => find("room-log") !== null && !find("new-room-form"), "the new room");
+    expect(get("room-log").textContent).toContain("This room has no messages yet.");
     expect(host.querySelector(".topbar .titles strong")?.textContent).toBe("Ideas");
   });
 
@@ -769,9 +800,7 @@ describe("App against the mock gateway", () => {
       await submit(get("new-bot-form"));
       await waitFor(() => find(`bot-${extraBot}`) !== null, "the new bot");
     }
-    await openRooms();
-    await click(get("room-room-planejamento"));
-    await waitFor(() => find("room-log") !== null, "the room log");
+    await enterPlanning();
     await click(get("panel-toggle"));
     await click(get("panel-settings"));
     await waitFor(() => find("room-menu") !== null, "the room settings");
@@ -1262,9 +1291,7 @@ describe("App against the mock gateway", () => {
       await press("Escape");
       expect(get("sidebar").classList.contains("open")).toBe(true);
 
-      await openRooms();
-      await click(get("room-room-planejamento"));
-      await waitFor(() => find("room-log") !== null, "the room log");
+      await enterPlanning();
       expect(get("sidebar").classList.contains("open")).toBe(false);
       await click(get("menu"));
       expect(get("sidebar").classList.contains("open")).toBe(true);

@@ -228,6 +228,40 @@ describe("conversation card", () => {
     expect(onLoad).toHaveBeenCalledTimes(2);
   });
 
+  it("makes just one list request on reconnect after an initial failure", async () => {
+    const onLoad = vi.fn(async () => north).mockRejectedValueOnce(new Error("Unavailable"));
+    await render({ onLoad, activeId: "n1" });
+    expect(find("history-load-error")).not.toBeNull();
+    await render({ onLoad, activeId: "n1", connected: false });
+    await render({ onLoad, activeId: "n1" });
+    expect(onLoad).toHaveBeenCalledTimes(2);
+    expect(find("session-n1")).not.toBeNull();
+    expect(find("history-load-error")).toBeNull();
+  });
+
+  it.each([true, false])(
+    "waits for a refreshed list before following a selection (present=%s)",
+    async (present) => {
+      let finish!: (rows: StoredSession[]) => void;
+      const onLoad = vi
+        .fn(async () => north)
+        .mockResolvedValueOnce(north)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        );
+      await render({ onLoad, activeId: "n1" });
+      await render({ onLoad, activeId: "n1", listEpoch: 1 });
+      await render({ onLoad, activeId: "s1", listEpoch: 1 });
+      expect(onLoad).toHaveBeenCalledTimes(2);
+      await act(async () => finish(present ? south : north));
+      expect(onLoad).toHaveBeenCalledTimes(present ? 2 : 3);
+      expect(Boolean(find("session-s1"))).toBe(present);
+    },
+  );
+
   it("follows a newly selected record even when the initial list failed", async () => {
     const onLoad = vi.fn(async () => north).mockRejectedValueOnce(new Error("Unavailable"));
     await render({ onLoad, activeId: "n1", connected: false });
