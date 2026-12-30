@@ -228,6 +228,18 @@ describe("conversation card", () => {
     expect(onLoad).toHaveBeenCalledTimes(2);
   });
 
+  it("follows a newly selected record even when the initial list failed", async () => {
+    const onLoad = vi.fn(async () => north).mockRejectedValueOnce(new Error("Unavailable"));
+    await render({ onLoad, activeId: "n1", connected: false });
+    await render({ onLoad, activeId: "n1" });
+    expect(find("history-load-error")).not.toBeNull();
+    expect(onLoad).toHaveBeenCalledTimes(1);
+    await render({ onLoad, activeId: "n2" });
+    expect(find("session-n2")?.querySelector("button")?.className).toContain("selected");
+    expect(find("history-load-error")).toBeNull();
+    expect(onLoad).toHaveBeenCalledTimes(2);
+  });
+
   it("selects a conversation without moving it to the top of the card", async () => {
     const chats = [
       row("n1", "Field notes"),

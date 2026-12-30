@@ -92,7 +92,7 @@ function ProfileHistory(props: HistorySheetProps) {
   useEffect(() => {
     if (!connected) return;
     const active = props.activeId;
-    if (!active || !loadTick) return;
+    if (!active || (!loadTick && !action.error)) return;
     if (rowsRef.current.some((row) => row.id === active)) return;
     if (followedActive.current === active) return;
     followedActive.current = active;
@@ -138,7 +138,8 @@ function ProfileHistory(props: HistorySheetProps) {
       .then((ok) => {
         if (!ok) return;
         createAction.finish();
-        reload();
+        // 卡片按实际选中记录和列表事件刷新，过期的新建也可能正常返回。
+        if (!props.card) reload();
       });
   };
 

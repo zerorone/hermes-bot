@@ -384,6 +384,16 @@ async function closePanel(cdp, sessionId) {
   await waitFor(cdp, sessionId, "!document.querySelector('[data-testid=side-panel]')");
 }
 
+async function openSidebarSession(cdp, sessionId, id) {
+  await closePanel(cdp, sessionId);
+  const row = `document.querySelector('[data-testid=sidebar] [data-testid=session-${id}] button')`;
+  const more = "document.querySelector('[data-testid=history-sheet] > button.text-more')";
+  await waitFor(cdp, sessionId, `!!${row} || !!${more}`);
+  await evaluate(cdp, sessionId, `if (!${row}) ${more}.click()`);
+  await waitFor(cdp, sessionId, `!!${row}`);
+  await evaluate(cdp, sessionId, `${row}.click()`);
+}
+
 async function shotRoundedFrame(cdp, sessionId) {
   await mkdir(new URL("../docs/screenshots/rounded-frame/", import.meta.url), { recursive: true });
   await waitFor(
@@ -432,14 +442,7 @@ async function shotRoundedFrame(cdp, sessionId) {
   );
   await paint("light", "#d7dae3");
   await evaluate(cdp, sessionId, "document.querySelector('[data-testid=bot-default]').click()");
-  await openPanel(cdp, sessionId, "history");
-  await waitFor(cdp, sessionId, "!!document.querySelector('[data-testid=session-s-files] button')");
-  await evaluate(
-    cdp,
-    sessionId,
-    "document.querySelector('[data-testid=session-s-files] button').click()",
-  );
-  await closePanel(cdp, sessionId);
+  await openSidebarSession(cdp, sessionId, "s-files");
   await waitFor(
     cdp,
     sessionId,
@@ -492,14 +495,7 @@ async function shotFileViewers(cdp, sessionId) {
     sessionId,
     "!!document.querySelector('[data-testid=panel-toggle]') && document.body.innerText.includes('127.0.0.1')",
   );
-  await openPanel(cdp, sessionId, "history");
-  await waitFor(cdp, sessionId, "!!document.querySelector('[data-testid=session-s-files] button')");
-  await evaluate(
-    cdp,
-    sessionId,
-    "document.querySelector('[data-testid=session-s-files] button').click()",
-  );
-  await closePanel(cdp, sessionId);
+  await openSidebarSession(cdp, sessionId, "s-files");
   await waitFor(
     cdp,
     sessionId,
@@ -588,19 +584,12 @@ async function shotRightPanel(cdp, sessionId) {
     sessionId,
     "document.body.innerText.includes('Conectado') && document.body.innerText.includes('127.0.0.1') && !!document.querySelector('[data-testid=panel-toggle]')",
   );
-  await openPanel(cdp, sessionId, "history");
-  await waitFor(cdp, sessionId, "!!document.querySelector('[data-testid=session-s-files] button')");
-  await evaluate(
-    cdp,
-    sessionId,
-    "document.querySelector('[data-testid=session-s-files] button').click()",
-  );
+  await openSidebarSession(cdp, sessionId, "s-files");
   await waitFor(
     cdp,
     sessionId,
     "document.body.innerText.includes('fictional') && document.body.innerText.includes('127.0.0.1')",
   );
-  await closePanel(cdp, sessionId);
   const paint = async (theme, backdrop) => {
     await evaluate(
       cdp,
@@ -1168,6 +1157,14 @@ try {
   );
   await evaluate(cdp, sessionId, "document.querySelector('.modal button[type=button]').click()");
   await waitFor(cdp, sessionId, "!document.body.innerText.includes('Save and reconnect')");
+  await evaluate(cdp, sessionId, "document.querySelector('[data-testid=account-menu]').click()");
+  await waitFor(cdp, sessionId, "!!document.querySelector('[data-testid=account-rooms]')");
+  await evaluate(cdp, sessionId, "document.querySelector('[data-testid=account-rooms]').click()");
+  await waitFor(
+    cdp,
+    sessionId,
+    "document.querySelector('[data-testid=room-room-planejamento]')?.innerText.includes('Hermes: I can start with the scope.')",
+  );
   await evaluate(
     cdp,
     sessionId,
@@ -1176,7 +1173,7 @@ try {
   await waitFor(
     cdp,
     sessionId,
-    "document.body.innerText.includes('Hermes: I can start with the scope.') && document.body.innerText.includes('Hermes, Pesquisa') && !!document.querySelector('.bubble-who') && !document.body.innerText.includes('Escreveu') && !document.body.innerText.includes('Pensou')",
+    "document.querySelector('[data-testid=room-log]')?.innerText.includes('I can start with the scope.') && document.body.innerText.includes('Hermes, Pesquisa') && document.querySelector('[data-testid=room-log] .bubble-who')?.innerText.includes('Hermes') && !document.body.innerText.includes('Escreveu') && !document.body.innerText.includes('Pensou')",
   );
   await openPanel(cdp, sessionId, "room");
   await waitFor(
@@ -1686,14 +1683,18 @@ try {
     "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))",
   );
   await waitFor(cdp, sessionId, "!document.querySelector('[data-testid=slash-list]')");
-  await openPanel(cdp, sessionId, "history");
+  await closePanel(cdp, sessionId);
   await waitFor(
     cdp,
     sessionId,
-    "!!document.querySelector('[data-testid=history-list]') && document.body.innerText.includes('Old quote') && document.body.innerText.includes('Archived notes')",
+    "document.querySelector('[data-testid=sidebar] [data-testid=history-list]')?.innerText.includes('Old quote') && document.querySelector('[data-testid=history-sheet]').innerText.includes('Archived notes')",
+  );
+  await evaluate(
+    cdp,
+    sessionId,
+    "document.querySelector('[data-testid=history-sheet]').scrollIntoView({ block: 'nearest' })",
   );
   await shot(cdp, sessionId, new URL("../docs/screenshots/desktop-history.png", import.meta.url));
-  await closePanel(cdp, sessionId);
   await openPanel(cdp, sessionId, "bot");
   await waitFor(
     cdp,
@@ -1992,24 +1993,12 @@ try {
   await openPanel(cdp, sessionId, "files");
   await waitFor(cdp, sessionId, "!!document.querySelector('[data-testid=files-sheet]')");
   await shot(cdp, sessionId, new URL("../docs/screenshots/desktop-pt-files.png", import.meta.url));
-  await closePanel(cdp, sessionId);
-  await openPanel(cdp, sessionId, "history");
-  await waitFor(
-    cdp,
-    sessionId,
-    "!!document.querySelector('[data-testid=session-s-comparativo] button')",
-  );
-  await evaluate(
-    cdp,
-    sessionId,
-    "document.querySelector('[data-testid=session-s-comparativo] button').click()",
-  );
+  await openSidebarSession(cdp, sessionId, "s-comparativo");
   await waitFor(
     cdp,
     sessionId,
     "document.body.innerText.includes('Comparativo de notebooks') || document.body.innerText.includes('Atlas has the best battery')",
   );
-  await closePanel(cdp, sessionId);
   await evaluate(
     cdp,
     sessionId,

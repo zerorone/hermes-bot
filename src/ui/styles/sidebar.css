@@ -89,6 +89,14 @@
   overflow: auto;
   min-height: 0;
 }
+.nav-scroll > .info-card {
+  margin: 12px 0;
+  padding: 8px;
+  overflow-wrap: anywhere;
+}
+.nav-scroll .info-card-head {
+  flex-wrap: wrap;
+}
 .bots {
   list-style: none;
   margin: 0;
@@ -159,6 +167,28 @@
 }
 .bot-menu {
   top: calc(50% + 18px);
+}
+.rooms-list .sheet-head h2 {
+  flex: 1;
+}
+.rooms-list .bot-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.rooms-list .bots .bot-more {
+  position: static;
+  transform: none;
+  pointer-events: auto;
+  opacity: 1;
+  width: 36px;
+  height: 36px;
+  display: grid;
+}
+.rooms-list .bot-menu {
+  position: static;
+  grid-column: 1 / -1;
 }
 .edit-preview {
   display: flex;
@@ -612,6 +642,8 @@
   min-width: 100%;
   width: max-content;
   max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 100px);
+  overflow-y: auto;
 }
 /* Edit bot > Access: the MCP server form. Rows come from access.css. */
 .mcp-form {

@@ -58,7 +58,7 @@ function props(overrides: Partial<ComponentProps<typeof Sidebar>>) {
     waitingByBot: {},
     onOpenTasks: noop,
     onBotGroup: async () => undefined,
-    onOpenHistory: noop,
+    history: <div data-testid="history" />,
     onOpenFiles: noop,
     onDisbandRoom: async () => undefined,
   };
@@ -97,6 +97,8 @@ describe("saved connections in the account menu", () => {
     );
     expect(find("account-gateway")?.textContent).toBe("Casa");
     await act(async () => find("account-menu")!.click());
+    expect(find("account-rooms")).toBeNull();
+    expect(find("history")).not.toBeNull();
     expect(find("account-connection-a")).toBeNull();
     const other = find("account-connection-b")!;
     expect(other.textContent).toContain("Switch to Cliente X");

@@ -158,6 +158,9 @@ export function App() {
   useEffect(() => {
     setQuote(null);
   }, [viewKey, chat.phase, chat.selectedRecordId]);
+  useEffect(() => {
+    if (chat.selectedRecordId) chat.setDrawerOpen(false);
+  }, [chat.selectedRecordId]);
   const [roomDialog, setRoomDialog] = useState(false);
   const activeProfile = chat.profiles.find((profile) => profile.name === chat.profile);
   const disconnected = chat.status !== "open" && chat.status !== "idle";
@@ -513,6 +516,7 @@ export function App() {
           />
         ) : null}
         <Sidebar
+          key={chat.identityEpoch}
           t={t}
           profiles={chat.profiles}
           profile={chat.profile}
@@ -540,9 +544,36 @@ export function App() {
           )}
           onOpenTasks={openTasksFor}
           onBotGroup={(name, group) => chat.moveBotToGroup(name, group)}
-          onOpenHistory={(name) => {
-            void chat.selectProfile(name).then(() => openPanel("activity"));
-          }}
+          history={
+            chat.surface === "bot" ? (
+              <HistorySheet
+                card
+                t={t}
+                profile={chat.profile}
+                connected={gatewayOnline}
+                listEpoch={chat.sessionListEpoch}
+                onClose={() => chat.setDrawerOpen(false)}
+                activeId={chat.selectedRecordId ?? chat.sessionId}
+                onLoad={(query) => chat.loadHistory(query, chat.profile)}
+                onOpen={(row) => {
+                  chat.setDrawerOpen(false);
+                  void chat.openStoredSession(row);
+                }}
+                onCreate={chat.startConversation}
+                onPin={(row) =>
+                  chat.changeSession(row.id, { operation: "pin", pinned: !row.pinned })
+                }
+                onArchive={(row) =>
+                  chat.changeSession(row.id, { operation: "archive", archived: !row.archived })
+                }
+                onRename={(row, title) =>
+                  chat.changeSession(row.id, { operation: "rename", title })
+                }
+                onDelete={(row) => chat.changeSession(row.id, { operation: "delete" })}
+                onExport={(row) => chat.exportSession(row.id)}
+              />
+            ) : null
+          }
           onOpenFiles={(name) => {
             if (chat.surface === "bot" && chat.profile === name) {
               chat.setDrawerOpen(false);
@@ -975,69 +1006,32 @@ export function App() {
                     </div>
                     <div className="side-body">
                       {shownTab === "activity" ? (
-                        <>
-                          <TasksPanel
-                            t={t}
-                            locale={chat.locale}
-                            open={chat.tasksOpen}
-                            serverUrl={chat.serverUrl}
-                            profile={taskProfileName}
-                            profileLabel={
-                              chat.profiles.find((row) => row.name === taskProfileName)
-                                ?.display_name || taskProfileName
-                            }
-                            sessionId={taskSession}
-                            profileSessions={chat.ownedSessions}
-                            members={taskMembers}
-                            board={chat.board}
-                            onProfile={chat.focusTaskProfile}
-                            onClose={closePanel}
-                            onStopSubagent={(id) => chat.stopSubagent(id)}
-                            onStopProcess={(id) => chat.stopProcess(id)}
-                            onToggleJob={(job) => void chat.toggleJob(job)}
-                            onSaveJob={(draft) => chat.saveJob(draft)}
-                            onDeleteJob={(id) => chat.deleteJob(id)}
-                            onRunJob={(id) => chat.runJob(id)}
-                            onJobRuns={(id) => chat.jobRuns(id)}
-                            onTargets={() => chat.deliveryTargets()}
-                            onLoadJob={(draft) => chat.loadJob(draft)}
-                          />
-                          {chat.surface === "bot" ? (
-                            <HistorySheet
-                              card
-                              t={t}
-                              profile={chat.profile}
-                              connected={chat.status === "open"}
-                              listEpoch={chat.sessionListEpoch}
-                              onClose={closePanel}
-                              activeId={chat.sessionId}
-                              onLoad={(query) => chat.loadHistory(query, chat.profile)}
-                              onOpen={(row) => {
-                                void chat.openStoredSession(row);
-                              }}
-                              onCreate={(title) => chat.startConversation(title)}
-                              onPin={(row) =>
-                                chat.changeSession(row.id, {
-                                  operation: "pin",
-                                  pinned: !row.pinned,
-                                })
-                              }
-                              onArchive={(row) =>
-                                chat.changeSession(row.id, {
-                                  operation: "archive",
-                                  archived: !row.archived,
-                                })
-                              }
-                              onRename={(row, title) =>
-                                chat.changeSession(row.id, { operation: "rename", title })
-                              }
-                              onDelete={(row) =>
-                                chat.changeSession(row.id, { operation: "delete" })
-                              }
-                              onExport={(row) => chat.exportSession(row.id)}
-                            />
-                          ) : null}
-                        </>
+                        <TasksPanel
+                          t={t}
+                          locale={chat.locale}
+                          open={chat.tasksOpen}
+                          serverUrl={chat.serverUrl}
+                          profile={taskProfileName}
+                          profileLabel={
+                            chat.profiles.find((row) => row.name === taskProfileName)
+                              ?.display_name || taskProfileName
+                          }
+                          sessionId={taskSession}
+                          profileSessions={chat.ownedSessions}
+                          members={taskMembers}
+                          board={chat.board}
+                          onProfile={chat.focusTaskProfile}
+                          onClose={closePanel}
+                          onStopSubagent={(id) => chat.stopSubagent(id)}
+                          onStopProcess={(id) => chat.stopProcess(id)}
+                          onToggleJob={(job) => void chat.toggleJob(job)}
+                          onSaveJob={(draft) => chat.saveJob(draft)}
+                          onDeleteJob={(id) => chat.deleteJob(id)}
+                          onRunJob={(id) => chat.runJob(id)}
+                          onJobRuns={(id) => chat.jobRuns(id)}
+                          onTargets={() => chat.deliveryTargets()}
+                          onLoadJob={(draft) => chat.loadJob(draft)}
+                        />
                       ) : shownTab === "memory" ? (
                         <MemoryPane key={memoryKey} t={t} api={botMemory} />
                       ) : (

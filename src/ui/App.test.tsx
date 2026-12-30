@@ -123,7 +123,10 @@ describe("App against the mock gateway", () => {
   async function demoSignIn() {
     await click(get("demo-login"));
     await waitFor(() => find("bot-default") !== null, "the bot list");
-    await waitFor(() => text().includes("Hi, what can you do?"), "the default transcript");
+    await waitFor(
+      () => find("message-list")?.textContent?.includes("Hi, what can you do?") ?? false,
+      "the default transcript",
+    );
   }
 
   it("shows the sign-in form with the demo shortcut in the browser", () => {
@@ -285,6 +288,11 @@ describe("App against the mock gateway", () => {
   it("opens, switches and closes the side panel, and remembers it", async () => {
     await demoSignIn();
     expect(find("side-panel")).toBeNull();
+    const history = get("history-sheet");
+    expect(get("sidebar").contains(history)).toBe(true);
+    expect(
+      get("bot-default").compareDocumentPosition(history) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     const toggle = get("panel-toggle");
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
 
@@ -292,6 +300,9 @@ describe("App against the mock gateway", () => {
     expect(find("side-panel")).not.toBeNull();
     expect(get("panel-toggle").getAttribute("aria-pressed")).toBe("true");
     expect(get("panel-tab-activity").getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelectorAll("[data-testid=history-sheet]")).toHaveLength(1);
+    expect(get("side-panel").contains(history)).toBe(false);
+    expect(find("tasks-panel")).not.toBeNull();
     expect(localStorage.getItem("hermes.sidePanel.open")).toBe("1");
 
     await click(get("panel-tab-library"));
@@ -300,6 +311,7 @@ describe("App against the mock gateway", () => {
 
     await click(get("panel-close"));
     expect(find("side-panel")).toBeNull();
+    expect(get("history-sheet")).toBe(history);
     expect(localStorage.getItem("hermes.sidePanel.open")).toBe("0");
   });
 
@@ -378,7 +390,6 @@ describe("App against the mock gateway", () => {
   });
 
   async function openNotebookFiles() {
-    await click(get("panel-toggle"));
     await waitFor(() => find("history-list") !== null, "the conversation list");
     await waitFor(
       () => find("session-s-files")?.querySelector("button") != null,
@@ -439,16 +450,112 @@ describe("App against the mock gateway", () => {
     expect(get("attach-chips").textContent).toContain(url);
   }
 
-  it("titles the header with the conversation opened from the panel", async () => {
+  it("titles the header with the conversation opened from the sidebar", async () => {
     await demoSignIn();
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
-    await openNotebookFiles();
+    await waitFor(() => find("session-s-files") !== null, "the notebook row");
+    const original = HermesClient.prototype.request;
+    const request = vi
+      .spyOn(HermesClient.prototype, "request")
+      .mockImplementationOnce(async function (this: HermesClient, ...args) {
+        const snapshot = await original.apply(this, args);
+        return { ...(snapshot as object), session_id: "live-files", stored_session_id: "s-files" };
+      });
+    try {
+      await openNotebookFiles();
+      expect(request).toHaveBeenCalledWith("session.resume", {
+        profile: "default",
+        session_id: "s-files",
+      });
+      await waitFor(
+        () => find("message-list")?.textContent?.includes("fictional notebook notes") ?? false,
+        "the notebook transcript",
+      );
+      expect(get("session-s-files").querySelector(".selected")).not.toBeNull();
+    } finally {
+      request.mockRestore();
+    }
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Notebook files");
 
     await click(get("history-back"));
     await waitFor(() => find("history-back") === null, "the bot chat");
     expect(host.querySelector(".topbar .titles span")?.textContent).toBe("Continuous chat");
   });
+
+  it("keeps the drawer on creation failure and enters the new conversation on retry", async () => {
+    await demoSignIn();
+    await click(get("menu"));
+    await waitFor(() => find("session-s-files") !== null, "the conversation list");
+    const request = vi
+      .spyOn(HermesClient.prototype, "request")
+      .mockRejectedValueOnce(new Error("Create failed"));
+    try {
+      await click(get("history-new"));
+      expect(request).toHaveBeenCalledWith(
+        "session.create",
+        expect.objectContaining({ profile: "default" }),
+      );
+      expect(get("history-new-error").textContent).toContain("Create failed");
+      expect(get("sidebar").classList.contains("open")).toBe(true);
+    } finally {
+      request.mockRestore();
+    }
+    await click(get("history-new"));
+    await waitFor(() => find("history-back") !== null, "the new conversation");
+    expect(find("history-new-error")).toBeNull();
+    expect(get("sidebar").classList.contains("open")).toBe(false);
+    expect(host.querySelector(".topbar .titles span")?.textContent).toBe("New conversation");
+    await waitFor(
+      () => get("history-list").querySelector(".selected")?.textContent === "New conversation",
+      "the selected new row",
+    );
+  });
+
+  it.each([true, false])(
+    "ignores a late creation after reselecting the bot (switch=%s)",
+    async (switchBot) => {
+      await demoSignIn();
+      await openNotebookFiles();
+      await waitFor(() => !(get("composer") as HTMLTextAreaElement).disabled, "the stored chat");
+      await click(get("menu"));
+      let finish!: () => void;
+      const request = vi.spyOn(HermesClient.prototype, "request").mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ session_id: "late" });
+          }),
+      );
+      try {
+        await click(get("history-new"));
+        expect(request).toHaveBeenCalledWith(
+          "session.create",
+          expect.objectContaining({ profile: "default" }),
+        );
+        if (switchBot) {
+          await click(get("bot-pesquisa"));
+          await waitFor(() => find("session-s-viagem") !== null, "the other bot's history");
+          expect(find("session-s-files")).toBeNull();
+          await click(get("menu"));
+        }
+        await click(get("bot-default"));
+        await waitFor(
+          () => find("session-s-bot-default")?.querySelector(".selected") != null,
+          "the original bot's history",
+        );
+        await click(get("menu"));
+        request.mockClear();
+        await act(async () => finish());
+        expect(get("sidebar").classList.contains("open")).toBe(true);
+        expect(find("history-back")).toBeNull();
+        expect(request).not.toHaveBeenCalledWith(
+          "session.list",
+          expect.objectContaining({ scope: "stored" }),
+        );
+      } finally {
+        request.mockRestore();
+      }
+    },
+  );
 
   it.each([false, true])("late submit clears only sent draft (edit=%s)", async (edit) => {
     await demoSignIn();
@@ -474,6 +581,7 @@ describe("App against the mock gateway", () => {
     try {
       await submit(composer().form!);
       await waitFor(() => acked, "prompt.submit ack");
+      await click(get("panel-toggle"));
       await openNotebookFiles();
       await click(get("panel-close"));
       expect(find("side-panel")).toBeNull();
@@ -599,17 +707,58 @@ describe("App against the mock gateway", () => {
   it("offers no delete for the default bot", async () => {
     await demoSignIn();
     await click(get("edit-bot-default"));
+    expect(find("bot-history-default")).toBeNull();
     expect(find("edit-bot-action-default")).not.toBeNull();
     expect(find("bot-delete-default")).toBeNull();
   });
 
-  it("opens a room from the sidebar", async () => {
-    await demoSignIn();
+  async function openRooms() {
+    await click(get("account-menu"));
+    await waitFor(() => find("account-rooms") !== null, "the rooms entry");
+    await click(get("account-rooms"));
     await waitFor(() => find("room-room-planejamento") !== null, "the room list");
+  }
+
+  it("keeps rooms in the account menu and opens a room without a history card", async () => {
+    await demoSignIn();
+    expect(find("room-room-planejamento")).toBeNull();
+    expect(find("new-room")).toBeNull();
+    await openRooms();
+    expect(get("room-room-planejamento").closest(".sidebar")).toBeNull();
+    await click(get("rooms-close"));
+    expect(find("room-room-planejamento")).toBeNull();
+    expect(find("history-sheet")).not.toBeNull();
+    await openRooms();
+    await click(get("room-more-room-planejamento"));
+    await click(get("room-disband-room-planejamento"));
+    const confirm = get("confirm-disband-sidebar");
+    expect(host.querySelectorAll(".modal")).toHaveLength(1);
+    await click(confirm.querySelector<HTMLButtonElement>("button.quiet")!);
+    expect(mock.state.calls.some((c) => c.method === "groups.disband")).toBe(false);
+    await openRooms();
     await click(get("room-room-planejamento"));
     await waitFor(() => find("room-log") !== null, "the room log");
+    expect(host.querySelector(".modal")).toBeNull();
+    expect(find("history-sheet")).toBeNull();
     expect(host.querySelector(".topbar .titles strong")?.textContent).toBe("Planning");
     expect(host.querySelector(".topbar .titles span")?.textContent).toContain("Pesquisa");
+    await click(get("bot-default"));
+    await waitFor(() => find("session-s-files") !== null, "the bot's conversations");
+  });
+
+  it("creates and enters a room from the account menu without stacked dialogs", async () => {
+    await demoSignIn();
+    await openRooms();
+    await click(get("new-room"));
+    const form = get("new-room-form");
+    expect(host.querySelectorAll(".modal")).toHaveLength(1);
+    await type(form.querySelector("input")!, "Ideas");
+    for (const member of form.querySelectorAll<HTMLInputElement>("input[type=checkbox]")) {
+      await click(member);
+    }
+    await submit(form);
+    await waitFor(() => find("room-log") !== null && !find("new-room-form"), "the new room");
+    expect(host.querySelector(".topbar .titles strong")?.textContent).toBe("Ideas");
   });
 
   async function openRoomSettings(extraBot = "") {
@@ -620,7 +769,7 @@ describe("App against the mock gateway", () => {
       await submit(get("new-bot-form"));
       await waitFor(() => find(`bot-${extraBot}`) !== null, "the new bot");
     }
-    await waitFor(() => find("room-room-planejamento") !== null, "the room list");
+    await openRooms();
     await click(get("room-room-planejamento"));
     await waitFor(() => find("room-log") !== null, "the room log");
     await click(get("panel-toggle"));
@@ -1098,6 +1247,11 @@ describe("App against the mock gateway", () => {
       await press("Escape");
       expect(get("sidebar").classList.contains("open")).toBe(true);
 
+      await openNotebookFiles();
+      expect(get("sidebar").classList.contains("open")).toBe(false);
+      await click(get("menu"));
+      expect(get("sidebar").classList.contains("open")).toBe(true);
+
       await click(get("bot-pesquisa"));
       await waitFor(
         () => host.querySelector(".topbar .titles strong")?.textContent === "Pesquisa",
@@ -1108,7 +1262,7 @@ describe("App against the mock gateway", () => {
       await press("Escape");
       expect(get("sidebar").classList.contains("open")).toBe(true);
 
-      await waitFor(() => find("room-room-planejamento") !== null, "the room list");
+      await openRooms();
       await click(get("room-room-planejamento"));
       await waitFor(() => find("room-log") !== null, "the room log");
       expect(get("sidebar").classList.contains("open")).toBe(false);

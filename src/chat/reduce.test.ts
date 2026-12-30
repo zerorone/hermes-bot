@@ -10,6 +10,31 @@ import {
 describe("timeline", () => {
   const retry =
     "\u26a0\ufe0f  deepseek-v4.1-flash-1214 rejected replayed reasoning — retrying without it for this model.";
+  const recall = "GBrain — recalled 1 memory";
+
+  it.each(["agent.print", "status.update"])("hides only complete GBrain recalls in %s", (type) => {
+    const items = timelineFromTranscript([{ role: "user", text: recall }]);
+    for (const text of [
+      recall,
+      recall.repeat(2),
+      "  \u{1f9e0} GBrain — recalled 2 memories  \u{1f9e0} GBrain — recalled relevant memory ",
+      "\u{1f9e0}GBrain — recalled 10 memories\n" + recall,
+    ]) {
+      expect(applyEvent(items, { type, payload: { text } })).toEqual(items);
+    }
+    for (const text of [
+      "GBrain — recall failed",
+      "Other — recalled 1 memory",
+      "Error: " + recall,
+      recall + "\nGBrain failed",
+      recall + "  Other — recalled 2 memories",
+    ]) {
+      expect(applyEvent(items, { type, payload: { text } }).at(-1)).toMatchObject({
+        kind: "status",
+        text,
+      });
+    }
+  });
 
   it.each(["agent.print", "status.update"])("hides only exact retry lines in %s", (type) => {
     const items = timelineFromTranscript([{ role: "user", text: retry }]);
@@ -38,14 +63,14 @@ describe("timeline", () => {
     }
   });
 
-  it("preserves the same retry text in chat and error events", () => {
-    let items = timelineFromTranscript([{ role: "user", text: retry }]);
-    items = applyEvent(items, { type: "message.complete", seq: 4, payload: { text: retry } });
-    items = applyEvent(items, { type: "error", seq: 5, payload: { message: retry } });
+  it.each([retry, recall])("preserves the same text in chat and error events", (text) => {
+    let items = timelineFromTranscript([{ role: "user", text }]);
+    items = applyEvent(items, { type: "message.complete", seq: 4, payload: { text } });
+    items = applyEvent(items, { type: "error", seq: 5, payload: { message: text } });
     expect(items).toMatchObject([
-      { kind: "message", role: "user", text: retry },
-      { kind: "message", role: "assistant", text: retry },
-      { kind: "error", id: "error-5", text: retry },
+      { kind: "message", role: "user", text },
+      { kind: "message", role: "assistant", text },
+      { kind: "error", id: "error-5", text },
     ]);
   });
 

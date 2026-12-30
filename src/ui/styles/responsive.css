@@ -1,4 +1,12 @@
 /* Phone layout: narrow windows and the phone-app shell. */
+.shell.with-panel
+  > .modal:has(
+    > .rooms-list,
+    > [data-testid="new-room-form"],
+    > [data-testid="confirm-disband-sidebar"]
+  ) {
+  z-index: 110;
+}
 @media (max-width: 800px) {
   .modal,
   .modal.sheet {

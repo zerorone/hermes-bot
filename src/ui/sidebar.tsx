@@ -1,4 +1,4 @@
-import { Fragment, useState, type PointerEvent } from "react";
+import { Fragment, useState, type PointerEvent, type ReactNode } from "react";
 import {
   AVATAR_LABEL_KEY,
   AVATAR_ROW_KEY,
@@ -129,11 +129,12 @@ export function Sidebar(props: {
   waitingByBot: Record<string, number>;
   onOpenTasks: (name: string) => void;
   onBotGroup: (name: string, group: string | null) => Promise<void>;
-  onOpenHistory: (name: string) => void;
+  history: ReactNode;
   onOpenFiles: (name: string) => void;
   onDisbandRoom: (id: string) => Promise<void>;
 }) {
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [roomsOpen, setRoomsOpen] = useState(false);
   const [disbandId, setDisbandId] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [groupFor, setGroupFor] = useState<ProfileRow | null>(null);
@@ -175,7 +176,11 @@ export function Sidebar(props: {
       (id) => props.rooms.find((room) => room.room_id === id)?.name ?? id,
     ),
   ];
-  return (
+  const openRoom = (id: string) => {
+    setRoomsOpen(false);
+    props.onRoom(id);
+  };
+  const navigation = (
     <aside className={props.open ? "sidebar open" : "sidebar"} data-testid="sidebar">
       <div className="brand" data-tauri-drag-region>
         <Wing />
@@ -302,11 +307,6 @@ export function Sidebar(props: {
                   }
                   items={[
                     {
-                      label: props.t("history.open"),
-                      testId: `bot-history-${profile.name}`,
-                      onSelect: () => props.onOpenHistory(profile.name),
-                    },
-                    {
                       label: props.t("files.menu"),
                       testId: `bot-files-${profile.name}`,
                       onSelect: () => props.onOpenFiles(profile.name),
@@ -361,71 +361,7 @@ export function Sidebar(props: {
             </>
           );
         })()}
-        {props.roomsEnabled ? (
-          <>
-            <div className="section-head">
-              <h2>{props.t("nav.rooms")}</h2>
-              <button
-                className="ghost"
-                type="button"
-                data-testid="new-room"
-                aria-label={props.t("nav.newRoom")}
-                title={props.t("nav.newRoom")}
-                onClick={props.onNewRoom}
-              >
-                <PlusIcon />
-              </button>
-            </div>
-            <ul className="bots">
-              {props.rooms.map((room) => (
-                <li key={room.room_id} className="bot-line" {...rowMenu}>
-                  <button
-                    type="button"
-                    data-testid={`room-${room.room_id}`}
-                    className={
-                      props.surface === "room" && room.room_id === props.roomId ? "selected" : ""
-                    }
-                    onClick={() => props.onRoom(room.room_id)}
-                  >
-                    <i className="room-mark">#</i>
-                    <span>
-                      <strong>{room.name}</strong>
-                      <small>
-                        {roomSubtitle(
-                          room,
-                          props.roomPreviews[room.room_id],
-                          props.t("preview.you"),
-                        )}
-                      </small>
-                    </span>
-                    {props.roomPreviews[room.room_id]?.unread ? (
-                      <i className="unread-dot" aria-hidden="true" />
-                    ) : null}
-                  </button>
-                  <Menu
-                    label={props.t("room.more")}
-                    testId={`room-more-${room.room_id}`}
-                    triggerClassName="bot-more"
-                    popClassName="bot-menu"
-                    items={[
-                      {
-                        label: props.t("room.open"),
-                        onSelect: () => props.onRoom(room.room_id),
-                      },
-                      {
-                        label: props.t("room.disband"),
-                        testId: `room-disband-${room.room_id}`,
-                        danger: true,
-                        separated: true,
-                        onSelect: () => setDisbandId(room.room_id),
-                      },
-                    ]}
-                  />
-                </li>
-              ))}
-            </ul>
-          </>
-        ) : null}
+        {props.history}
       </div>
       <footer className="account">
         <div className="account-id" data-testid="account-id" title={hostOf(props.serverUrl)}>
@@ -526,6 +462,15 @@ export function Sidebar(props: {
                   !(props.onNewConnection && savedConnections.length > 0),
                 onSelect: props.onSettings,
               },
+              ...(props.roomsEnabled
+                ? [
+                    {
+                      label: props.t("nav.rooms"),
+                      testId: "account-rooms",
+                      onSelect: () => setRoomsOpen(true),
+                    },
+                  ]
+                : []),
               {
                 label: props.t("about.open"),
                 testId: "account-about",
@@ -557,24 +502,6 @@ export function Sidebar(props: {
           onConfirm={async () => {
             await props.onLogout();
             setConfirmLogout(false);
-          }}
-        />
-      ) : null}
-      {disbandId ? (
-        <ConfirmDialog
-          title={props.t("room.disbandConfirm")}
-          body={props.t("room.disbandBody")}
-          confirmLabel={props.t("room.disband")}
-          cancelLabel={props.t("nav.cancel")}
-          danger
-          testId="confirm-disband-sidebar"
-          pendingLabel={props.t("pending.disbanding")}
-          slowText={props.t("pending.slowDisbandRoom")}
-          errorFallback={props.t("error.http")}
-          onCancel={() => setDisbandId(null)}
-          onConfirm={async () => {
-            await props.onDisbandRoom(disbandId);
-            setDisbandId(null);
           }}
         />
       ) : null}
@@ -611,6 +538,104 @@ export function Sidebar(props: {
         />
       ) : null}
     </aside>
+  );
+  return (
+    <>
+      {navigation}
+      {props.roomsEnabled && roomsOpen ? (
+        <Modal label={props.t("nav.rooms")} onClose={() => setRoomsOpen(false)}>
+          <form className="rooms-list">
+            <ModalHead
+              title={props.t("nav.rooms")}
+              closeLabel={props.t("nav.close")}
+              closeTestId="rooms-close"
+              onClose={() => setRoomsOpen(false)}
+            >
+              <button
+                className="quiet"
+                type="button"
+                data-testid="new-room"
+                onClick={() => {
+                  setRoomsOpen(false);
+                  props.onNewRoom();
+                }}
+              >
+                {props.t("nav.newRoom")}
+              </button>
+            </ModalHead>
+            <ul className="bots">
+              {props.rooms.map((room) => (
+                <li key={room.room_id} className="bot-line" {...rowMenu}>
+                  <button
+                    type="button"
+                    data-testid={`room-${room.room_id}`}
+                    className={
+                      props.surface === "room" && room.room_id === props.roomId ? "selected" : ""
+                    }
+                    onClick={() => openRoom(room.room_id)}
+                  >
+                    <i className="room-mark">#</i>
+                    <span>
+                      <strong>{room.name}</strong>
+                      <small>
+                        {roomSubtitle(
+                          room,
+                          props.roomPreviews[room.room_id],
+                          props.t("preview.you"),
+                        )}
+                      </small>
+                    </span>
+                    {props.roomPreviews[room.room_id]?.unread ? (
+                      <i className="unread-dot" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                  <Menu
+                    label={props.t("room.more")}
+                    testId={`room-more-${room.room_id}`}
+                    triggerClassName="bot-more"
+                    popClassName="bot-menu"
+                    items={[
+                      {
+                        label: props.t("room.open"),
+                        onSelect: () => openRoom(room.room_id),
+                      },
+                      {
+                        label: props.t("room.disband"),
+                        testId: `room-disband-${room.room_id}`,
+                        danger: true,
+                        separated: true,
+                        onSelect: () => {
+                          setRoomsOpen(false);
+                          setDisbandId(room.room_id);
+                        },
+                      },
+                    ]}
+                  />
+                </li>
+              ))}
+            </ul>
+          </form>
+        </Modal>
+      ) : null}
+      {disbandId ? (
+        <ConfirmDialog
+          title={props.t("room.disbandConfirm")}
+          body={props.t("room.disbandBody")}
+          confirmLabel={props.t("room.disband")}
+          cancelLabel={props.t("nav.cancel")}
+          danger
+          testId="confirm-disband-sidebar"
+          pendingLabel={props.t("pending.disbanding")}
+          slowText={props.t("pending.slowDisbandRoom")}
+          errorFallback={props.t("error.http")}
+          onCancel={() => setDisbandId(null)}
+          onConfirm={async () => {
+            await props.onDisbandRoom(disbandId);
+            setDisbandId(null);
+          }}
+        />
+      ) : null}
+    </>
   );
 }
 

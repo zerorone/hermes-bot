@@ -83,6 +83,10 @@ function isReasoningRetry(text: string): boolean {
   );
 }
 
+// Hermes 可能把多条召回提示拼进同一个状态事件。
+const gbrainRecall =
+  /^(?:(?:\u{1f9e0}\ufe0f?\s*)?GBrain\s*—\s*recalled\s+(?:1\s+memory|(?:[2-9]|[1-9]\d+)\s+memories|relevant\s+memory)\s*)+$/u;
+
 export function applyEvent(items: TimelineItem[], event: GatewayEvent): TimelineItem[] {
   const next = items.map((item) => ({ ...item }));
   const payload = event.payload ?? {};
@@ -162,7 +166,7 @@ export function applyEvent(items: TimelineItem[], event: GatewayEvent): Timeline
 
   if (event.type === "status.update" || event.type === "agent.print") {
     const text = typeof payload.text === "string" ? payload.text : "";
-    if (isReasoningRetry(text)) return items;
+    if (isReasoningRetry(text) || gbrainRecall.test(text.trim())) return items;
     if (text) next.push({ kind: "status", id: `status-${event.seq ?? next.length}`, text });
     return next;
   }
