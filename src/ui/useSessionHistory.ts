@@ -80,6 +80,7 @@ export function useSessionQueue(
 
 export interface SessionHistoryDeps {
   onCreated: () => void;
+  activeVaultRecord: () => Pick<StoredSelection, "profile" | "id"> | null;
   clientRef: RefObject<HermesClient | null>;
   profileRef: RefObject<string>;
   surfaceRef: RefObject<Surface>;
@@ -173,8 +174,10 @@ export function useSessionHistory(deps: SessionHistoryDeps) {
     async (row: HistoryRow, onOpened?: () => void) => {
       const client = clientRef.current;
       if (!client || surfaceRef.current !== "bot") return;
-      const generation = invalidateSession();
       const name = profileRef.current;
+      const active = deps.activeVaultRecord();
+      if (active?.profile === name && active.id === row.id) return onOpened?.();
+      const generation = invalidateSession();
       selectHistory(deps, row);
       setHistoryPending(true);
       try {

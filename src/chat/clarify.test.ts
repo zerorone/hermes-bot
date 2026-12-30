@@ -36,8 +36,9 @@ function clarifyRequest(id: string, extra: Record<string, unknown> = {}): Server
 
 describe("clarify replies", () => {
   it("builds a submitted result and a cancel-all result without answers", () => {
-    expect(clarifySubmit({ tone: "Warm", sections: "Services, Process", deadline: null })).toEqual({
-      answers: { tone: "Warm", sections: "Services, Process", deadline: null },
+    const answers = { tone: "Warm", sections: '["Services","Process"]', deadline: null };
+    expect(clarifySubmit(answers)).toEqual({
+      answers,
       outcome: "submitted",
     });
     expect(clarifyCancel()).toEqual({ outcome: "cancelled" });

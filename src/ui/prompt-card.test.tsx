@@ -93,7 +93,9 @@ describe("secure prompt windows", () => {
 
   it("keeps multi-select editable until submit and shows every choice after answering", async () => {
     const prompt = shown("clarify", {
-      questions: [{ qid: "q", question: "Which?", choices: ["A", "B", "C"], multi_select: true }],
+      questions: [
+        { qid: "q", question: "Which?", choices: ["A", "B", "C", "B, C"], multi_select: true },
+      ],
     });
     await render(prompt);
     await click(buttonNamed("A"));
@@ -103,16 +105,96 @@ describe("secure prompt windows", () => {
     expect(lock).not.toHaveBeenCalled();
     expect(answers).toHaveLength(0);
     await click(buttonNamed("Submit"));
-    expect(answers).toEqual([{ answers: { q: "B, C" }, outcome: "submitted" }]);
-    await render({ ...prompt, status: "answered", locked: { q: "B, C" } });
-    const choices = ["A", "B", "C"].map(buttonNamed);
+    expect(answers).toEqual([{ answers: { q: '["B","C"]' }, outcome: "submitted" }]);
+    await render({ ...prompt, status: "answered", locked: { q: '["B","C"]' } });
+    const choices = ["A", "B", "C", "B, C"].map(buttonNamed);
     expect(choices.map((button) => button.getAttribute("aria-pressed"))).toEqual([
       "false",
       "true",
       "true",
+      "false",
     ]);
     expect(choices.every((button) => button.matches(":disabled"))).toBe(true);
     expect(choices[1].querySelector("svg")).not.toBeNull();
+    await render(prompt);
+    await click(buttonNamed("B, C"));
+    await click(buttonNamed("Submit"));
+    expect(answers[1]).toEqual({ answers: { q: '["B, C"]' }, outcome: "submitted" });
+    for (const q of ['["B, C"]', "B, C"]) {
+      await render({ ...prompt, status: "answered", locked: { q } });
+      expect(buttonNamed("B, C").getAttribute("aria-pressed")).toBe("true");
+      expect(buttonNamed("B").getAttribute("aria-pressed")).toBe("false");
+    }
+  });
+
+  it("keeps a typed multi answer intact and leaves an unanswered question null", async () => {
+    const prompt = shown("clarify", {
+      questions: [
+        { qid: "q", question: "Which?", choices: ["B", "C"], multi_select: true },
+        { qid: "skip", question: "Anything else?", multi_select: true },
+      ],
+    });
+    await render(prompt);
+    await click(buttonNamed("B"));
+    await type(host.querySelector("input")!, "B, C");
+    expect(buttonNamed("B").getAttribute("aria-pressed")).toBe("false");
+    await click(buttonNamed("Submit"));
+    expect(answers).toEqual([{ answers: { q: '["B, C"]', skip: null }, outcome: "submitted" }]);
+    for (const q of ['["B, C"]', "B, C"]) {
+      await render({ ...prompt, status: "answered", locked: { q, skip: null } });
+      expect(host.querySelector("fieldset p")?.textContent).toBe("B, C");
+      expect(host.querySelector('[aria-pressed="true"]')).toBeNull();
+    }
+  });
+
+  it("replaces free text when a multi-select choice is picked last", async () => {
+    await render(
+      shown("clarify", {
+        questions: [{ qid: "q", question: "Which?", choices: ["A", "B"], multi_select: true }],
+      }),
+    );
+    const input = host.querySelector("input")!;
+    await type(input, "Other");
+    await click(buttonNamed("B"));
+    expect(input.value).toBe("");
+    expect(buttonNamed("B").getAttribute("aria-pressed")).toBe("true");
+    await click(buttonNamed("Submit"));
+    expect(answers).toEqual([{ answers: { q: '["B"]' }, outcome: "submitted" }]);
+  });
+
+  it("does not settle a batch on the last choice before edits are submitted", async () => {
+    const prompt = shown("clarify", {
+      questions: [
+        { qid: "first", question: "First?", choices: ["A", "B"] },
+        { qid: "next", question: "Next?", choices: ["C", "D"] },
+      ],
+    });
+    await render(prompt);
+    await click(buttonNamed("A"));
+    const [first, next] = host.querySelectorAll("input");
+    await type(first!, "Revised");
+    expect(buttonNamed("A").getAttribute("aria-pressed")).toBe("false");
+    await click(buttonNamed("C"));
+    await type(next!, "Other");
+    expect(buttonNamed("C").getAttribute("aria-pressed")).toBe("false");
+    await click(buttonNamed("D"));
+    expect(next!.value).toBe("");
+    expect(lock).toHaveBeenCalledExactlyOnceWith("req-1", "first", "A");
+    expect(answers).toEqual([]);
+    await click(buttonNamed("Submit"));
+    expect(answers).toEqual([{ answers: { first: "Revised", next: "D" }, outcome: "submitted" }]);
+
+    lock.mockClear();
+    await render({ ...prompt, locked: { next: "C" } });
+    await click(buttonNamed("B"));
+    await type(host.querySelector("input")!, "Different");
+    expect(buttonNamed("B").getAttribute("aria-pressed")).toBe("false");
+    expect(lock).not.toHaveBeenCalled();
+    await click(buttonNamed("Submit"));
+    expect(answers[1]).toEqual({
+      answers: { first: "Different", next: "C" },
+      outcome: "submitted",
+    });
   });
 
   it("still locks a single choice, keeps free answers and expires without submitting", async () => {

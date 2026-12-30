@@ -66,6 +66,19 @@ export function lockedAnswers(params: Record<string, unknown>): Record<string, s
   return locked;
 }
 
+export function clarifyValues(answer: string | null | undefined, multi: boolean): string[] {
+  if (!answer?.trim()) return [];
+  if (multi) {
+    try {
+      const values: unknown = JSON.parse(answer);
+      if (Array.isArray(values) && values.every((item) => typeof item === "string")) return values;
+    } catch {
+      // 旧文本按一个答案回显，逗号也可能属于选项本身。
+    }
+  }
+  return [answer];
+}
+
 export function clarifySubmit(answers: Record<string, string | null>): ClarifyResult {
   return { answers, outcome: "submitted" };
 }

@@ -110,6 +110,7 @@ describe("gateway client", () => {
     }>;
     const submit = calls.filter((call) => call.method === "prompt.submit").at(-1);
     expect(submit?.params.submission_id).toMatch(/.+/);
+    expect(submit?.params).toHaveProperty("clarify_batch", true);
     expect(
       calls.some((call) => call.method === "session.list" && call.params.scope === "stored"),
     ).toBe(true);
@@ -182,10 +183,12 @@ describe("gateway client", () => {
       .toBe(true);
 
     await fetch(`${mock.url}/mock/replies?clear=1`);
+    const batches: Record<string, unknown>[] = [];
     client.onServerRequest((request) => {
       if (request.method !== "clarify") return;
+      batches.push(request.params);
       client.answer(request.id, {
-        answers: { tone: "Warm", sections: null, q1: "Friday" },
+        answers: { tone: "Warm", sections: '["Services","Process"]', q1: "Friday" },
         outcome: "submitted",
       });
     });
@@ -214,6 +217,17 @@ describe("gateway client", () => {
         timeout: 4000,
       })
       .toBe(true);
+
+    expect(batches).toEqual([
+      {
+        session_id: "s-welcome",
+        questions: [
+          expect.objectContaining({ qid: "tone" }),
+          expect.objectContaining({ qid: "sections", multi_select: true }),
+          expect.objectContaining({ qid: "q1" }),
+        ],
+      },
+    ]);
 
     const cancelEvents: GatewayEvent[] = [];
     client.onEvent((event) => cancelEvents.push(event));
@@ -365,6 +379,90 @@ describe("gateway client", () => {
     subscribe: vi.fn<FrameSocket["subscribe"]>(),
     send: vi.fn<FrameSocket["send"]>(),
     close: vi.fn(),
+  });
+
+  it("negotiates batch clarify per connection and only for ordinary chat submits", async () => {
+    const client = new HermesClient();
+    const params = { session_id: "s1", text: "question" };
+    for (const capability of [true, undefined, "true", false, true, null]) {
+      const socket = frameSocket();
+      const attaching = client.attach(socket);
+      const [{ onFrame }] = socket.subscribe.mock.calls[0]!;
+      socket.send.mockImplementation((frame) => {
+        const { method, id } = JSON.parse(frame);
+        const reply =
+          method === "client.capabilities" && capability === null
+            ? { error: { code: -32601, message: "unsupported" } }
+            : { result: { canonical_clarify_batch: capability } };
+        onFrame(JSON.stringify({ jsonrpc: "2.0", id, ...reply }));
+      });
+      onFrame(readyFrame);
+      await attaching;
+      await client.submitPrompt(params);
+      await client.submitPrompt(params);
+      await client.request("prompt.submit", { ...params, submission_id: "peer" });
+      const frames = socket.send.mock.calls.map(([frame]) => JSON.parse(frame));
+      expect(frames[0]).toMatchObject({
+        method: "client.capabilities",
+        params: { server_requests: true },
+      });
+      for (const frame of frames.slice(1, 3)) {
+        expect(frame.method).toBe("prompt.submit");
+        if (capability === true) expect(frame.params.clarify_batch).toBe(true);
+        else expect(frame.params).not.toHaveProperty("clarify_batch");
+      }
+      expect(frames[3].params).not.toHaveProperty("clarify_batch");
+    }
+    client.close();
+  });
+
+  it("settles a batch on its last lock and ignores late changes", async () => {
+    const client = await connect();
+    const session_id = "s-files";
+    try {
+      await client.request("session.resume", { profile: "default", session_id });
+      const request = vi.fn();
+      client.onServerRequest(request);
+      await client.submitPrompt({ session_id, text: "NEEDS_CLARIFY" });
+      await expect.poll(() => request.mock.calls.length).toBe(1);
+      const request_id = request.mock.calls[0]![0].id;
+      const lock = (question_id: string, answer: string) =>
+        client.request("clarify.lock", { request_id, question_id, answer });
+      await expect(lock("tone", "Warm")).resolves.toEqual({
+        status: "ok",
+        remaining: ["sections", "q1"],
+      });
+      await expect(lock("sections", '["Process"]')).resolves.toEqual({
+        status: "ok",
+        remaining: ["q1"],
+      });
+      await expect(lock("q1", "Friday")).resolves.toEqual({ status: "ok", remaining: [] });
+      await expect(lock("tone", "Direct")).resolves.toEqual({ status: "expired" });
+    } finally {
+      client.close();
+    }
+  });
+
+  it("gets a per-question event instead of a batch when the turn omits clarify_batch", async () => {
+    const client = await connect();
+    const session_id = "s-welcome";
+    try {
+      await client.request("session.resume", { profile: "default", session_id });
+      const received: string[] = [];
+      client.onEvent((event) => {
+        if (event.type === "clarify.request") received.push(event.type);
+      });
+      client.onServerRequest((request) => received.push(request.method));
+      await client.request("prompt.submit", {
+        session_id,
+        text: "NEEDS_CLARIFY",
+        submission_id: "unbatched",
+      });
+      await expect.poll(() => received.length).toBeGreaterThan(0);
+      expect(received).toEqual(["clarify.request"]);
+    } finally {
+      client.close();
+    }
   });
 
   it("only dispatches a live XMuse card.add once and refuses other plugin requests", async () => {

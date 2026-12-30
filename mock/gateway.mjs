@@ -2720,17 +2720,52 @@ function eventsSince(state, profile, params) {
   };
 }
 
-function ask(ws, state, answers, method, params) {
+function ask(ws, state, answers, method, params, row) {
   const id = `srq-${++state.requestCounter}`;
   const entry = { id, method, params };
   return new Promise((resolve) => {
-    answers.set(id, { resolve, method });
+    answers.set(id, { resolve, method, params });
     ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     if (method === "plugin.request") return;
     const profile = typeof params.profile === "string" ? params.profile : "default";
-    const row = findSession(state, profile, String(params.session_id ?? ""));
+    row ??= findSession(state, profile, String(params.session_id ?? ""));
     if (row) row.openRequest = entry;
   });
+}
+
+async function askClarify(ws, state, answers, row, batch) {
+  const questions = [
+    {
+      qid: "tone",
+      question: "Which tone should the page use?",
+      choices: ["Direct", "Warm"],
+      multi_select: false,
+    },
+    {
+      qid: "sections",
+      question: "Which sections should it include?",
+      choices: ["Services", "Process"],
+      multi_select: true,
+    },
+    { qid: "q1", question: "What is the deadline?", multi_select: false },
+  ];
+  if (batch) return ask(ws, state, answers, "clarify", { session_id: row.id, questions }, row);
+  for (const { question, choices, multi_select } of questions) {
+    const prompt_id = randomUUID();
+    const result = await new Promise((resolve) => {
+      answers.set(prompt_id, { method: "clarify.request", resolve });
+      emit(state, row, "clarify.request", {
+        kind: "clarify",
+        prompt_id,
+        execution_generation: row.generation,
+        question,
+        choices: choices ?? [],
+        multi_select,
+      });
+    });
+    if (result.closed) return result;
+  }
+  return { outcome: "submitted" };
 }
 
 function handleProfileWrite(ws, id, method, params, state) {
@@ -3596,6 +3631,7 @@ async function handleRpc(ws, frame, state, answers) {
   }
   if (method === "client.capabilities") {
     ok(ws, id, {
+      canonical_clarify_batch: true,
       server_requests: [
         "approval",
         "clarify",
@@ -3948,11 +3984,16 @@ async function handleRpc(ws, frame, state, answers) {
     ok(ws, id, { ok: true, command: params.command || params.text || "" });
     return;
   }
-  if (
-    method === "approval.respond" ||
-    method === "clarify.respond" ||
-    method === "request.answer"
-  ) {
+  if (method === "clarify.respond") {
+    const pending = answers.get(params.prompt_id);
+    if (pending?.method === "clarify.request") {
+      answers.delete(params.prompt_id);
+      pending.resolve(params);
+    }
+    ok(ws, id, { ok: true });
+    return;
+  }
+  if (method === "approval.respond" || method === "request.answer") {
     ok(ws, id, { ok: true });
     return;
   }
@@ -3973,7 +4014,7 @@ async function handleRpc(ws, frame, state, answers) {
     const admission = `adm-${randomUUID().slice(0, 8)}`;
     row.submissions.set(params.submission_id, admission);
     ok(ws, id, { status: "streaming", admission_id: admission });
-    void runTurn(ws, state, answers, row, String(params.text ?? ""));
+    void runTurn(ws, state, answers, row, String(params.text ?? ""), params.clarify_batch === true);
     return;
   }
   if (method === "file.attach") {
@@ -4041,7 +4082,18 @@ async function handleRpc(ws, frame, state, answers) {
     return;
   }
   if (method === "clarify.lock") {
-    ok(ws, id, { status: "ok", remaining: [] });
+    const pending = answers.get(params.request_id);
+    if (pending?.method !== "clarify") return ok(ws, id, { status: "expired" });
+    const qids = pending.params.questions.map((q) => q.qid);
+    if (!qids.includes(params.question_id)) return fail(ws, id, -32602, "invalid question_id");
+    const locked = (pending.params.answers ??= {});
+    locked[params.question_id] = params.answer;
+    const remaining = qids.filter((qid) => !(qid in locked));
+    if (!remaining.length) {
+      answers.delete(params.request_id);
+      pending.resolve({ answers: locked, outcome: "submitted" });
+    }
+    ok(ws, id, { status: "ok", remaining });
     return;
   }
   if (method === "request.answer") {
@@ -4068,7 +4120,7 @@ function sleep(ms, cancel) {
   });
 }
 
-async function runTurn(ws, state, answers, row, text) {
+async function runTurn(ws, state, answers, row, text, clarifyBatch) {
   const cancel = { cancelled: false };
   row.cancel = cancel;
   row.running = true;
@@ -4150,45 +4202,16 @@ async function runTurn(ws, state, answers, row, text) {
       : text.includes("NEEDS_SUDO")
         ? "sudo"
         : "clarify";
-    const result = await ask(
-      ws,
-      state,
-      answers,
-      kind,
+    const result =
       kind === "clarify"
-        ? {
-            session_id: row.id,
-            profile: profileOf(state, row),
-            request_id: "clarify-1",
-            questions: [
-              {
-                qid: "tone",
-                question: "Which tone should the page use?",
-                choices: ["Direct", "Warm"],
-                multi_select: false,
-              },
-              {
-                qid: "sections",
-                question: "Which sections should it include?",
-                choices: ["Services", "Process"],
-                multi_select: true,
-              },
-              {
-                qid: "q1",
-                question: "What is the deadline?",
-                choices: null,
-                multi_select: false,
-              },
-            ],
-          }
-        : {
+        ? await askClarify(ws, state, answers, row, clarifyBatch)
+        : await ask(ws, state, answers, kind, {
             session_id: row.id,
             profile: profileOf(state, row),
             request_id: `${kind}-1`,
             prompt: kind === "secret" ? "Enter the service token." : "sudo password.",
             env_var: kind === "secret" ? "SERVICE_TOKEN" : undefined,
-          },
-    );
+          });
     row.openRequest = null;
     if (!result || result.closed) {
       const denial = "No answer. Nothing ran.";

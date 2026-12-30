@@ -181,6 +181,7 @@ export function useChat() {
   const [identityEpoch, setIdentityEpoch] = useState(0);
   const profileRef = useRef("default");
   const sessionRef = useRef<string | null>(null);
+  const activeRecord = useRef<Pick<StoredSelection, "profile" | "id"> | null>(null);
   const surfaceRef = useRef<Surface>("bot");
   const roomRef = useRef<string | null>(null);
   const roomCursorRef = useRef(0);
@@ -268,6 +269,7 @@ export function useChat() {
     promptState.dismissVaultEntries(connected);
     releaseQueueRef.current = false;
     sessionRef.current = null;
+    activeRecord.current = null;
     setSessionId(null);
     return ++switchGen.current;
   }, []);
@@ -404,6 +406,10 @@ export function useChat() {
   const installSession = useCallback(
     (id: string, snapshot: HistorySnapshot) => {
       sessionRef.current = id;
+      activeRecord.current = selectedRef.current ?? {
+        profile: profileRef.current,
+        id: snapshot.stored_session_id || id,
+      };
       setSessionId(id);
       applySnapshot(id, snapshot);
       setHistoryPending(false);
@@ -887,6 +893,7 @@ export function useChat() {
 
   const { openStoredSession, ...history } = useSessionHistory({
     onCreated: () => setDrawer((current) => (current === drawer ? null : current)),
+    activeVaultRecord: () => (promptState.hasVaultEntry() ? activeRecord.current : null),
     clientRef,
     profileRef,
     surfaceRef,

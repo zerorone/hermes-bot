@@ -1169,6 +1169,45 @@ describe("App against the mock gateway", () => {
     await click(get("send"));
   }
 
+  it("submits one negotiated batch from chat with the edited answers shown on the card", async () => {
+    await demoSignIn();
+    await sendChat("NEEDS_CLARIFY");
+    await waitFor(() => !!find("clarify"), "the batch");
+    const card = get("clarify");
+    const choice = (label: string) =>
+      [...card.querySelectorAll("button")].find((button) => button.textContent === label)!;
+    const [tone, sections, deadline] = card.querySelectorAll("input");
+    await click(choice("Warm"));
+    await type(tone!, "Custom tone");
+    await type(sections!, "Other");
+    await click(choice("Services"));
+    await click(choice("Process"));
+    await type(deadline!, "Friday");
+    await click(choice("Submit"));
+    await waitFor(() => get("send").getAttribute("aria-label") === "Send", "the end of the turn");
+    const replies = await fetch(`${ORIGIN}/mock/replies`).then((res) => res.json());
+    expect(replies).toEqual([
+      {
+        id: "srq-1",
+        result: {
+          answers: { tone: "Custom tone", sections: '["Services","Process"]', q1: "Friday" },
+          outcome: "submitted",
+        },
+        error: null,
+      },
+    ]);
+    expect(mock.state.calls.filter((call) => call.method === "clarify.lock")).toEqual([
+      {
+        method: "clarify.lock",
+        params: { request_id: "srq-1", question_id: "tone", answer: "Warm" },
+      },
+    ]);
+    expect(get("clarify-answered").textContent).toContain("Custom tone");
+    expect(choice("Warm").getAttribute("aria-pressed")).toBe("false");
+    expect(choice("Services").getAttribute("aria-pressed")).toBe("true");
+    expect(choice("Process").getAttribute("aria-pressed")).toBe("true");
+  });
+
   async function openVaultEntry() {
     await demoSignIn();
     await sendChat("NEEDS_XMUSE_VAULT");
@@ -1268,6 +1307,38 @@ describe("App against the mock gateway", () => {
       answer.mockRestore();
     }
   });
+
+  it.each(["s-bot-default", "s-files"])(
+    "closes the drawer without resuming or cancelling the active XMuse card on %s",
+    async (id) => {
+      await demoSignIn();
+      if (id === "s-files") await openNotebookFiles();
+      await sendChat("NEEDS_XMUSE_VAULT");
+      await waitFor(() => !!find("vault-entry-add"), "the XMuse card");
+      const answer = vi.spyOn(HermesClient.prototype, "answer");
+      const request = vi.spyOn(HermesClient.prototype, "request");
+      try {
+        await click(get("menu"));
+        expect(get("sidebar").classList.contains("open")).toBe(true);
+        await click(get(`session-${id}`).querySelector<HTMLButtonElement>(".selected")!);
+        expect(get("sidebar").classList.contains("open")).toBe(false);
+        expect(request).not.toHaveBeenCalledWith("session.resume", {
+          profile: "default",
+          session_id: id,
+        });
+        expect(answer).not.toHaveBeenCalled();
+        await click(get("vault-entry-add"));
+        expect(page("vault-entry").getAttribute("role")).toBe("dialog");
+        await click(get("session-s-budget").querySelector("button")!);
+        expect(answer).toHaveBeenCalledExactlyOnceWith("srq-1", { ok: true, value: null });
+        expect(find("vault-entry-add")).toBeNull();
+        expect(document.querySelector("[data-testid=vault-entry]")).toBeNull();
+      } finally {
+        answer.mockRestore();
+        request.mockRestore();
+      }
+    },
+  );
 
   it.each(["history", "new", "timeout", "disconnect"])(
     "retires the XMuse form and clears inputs on %s",

@@ -42,6 +42,7 @@ interface Pending {
 export class HermesClient {
   private socket: FrameSocket | null = null;
   private generation = 0;
+  private clarifyBatch = false;
   private nextId = 1;
   private readonly pending = new Map<string, Pending>();
   private readonly watermarks = new Map<string, Cursor>();
@@ -94,6 +95,7 @@ export class HermesClient {
 
   async attach(socket: FrameSocket): Promise<ReadyInfo> {
     const generation = ++this.generation;
+    this.clarifyBatch = false;
     this.clearHeartbeat();
     this.rejectPending(new Error("socket replaced"));
     const previous = this.socket;
@@ -117,11 +119,15 @@ export class HermesClient {
     });
     previous?.close();
     const info = await ready;
-    try {
-      await this.request("client.capabilities", { server_requests: true }, 5000);
-    } catch {
-      // A refused or timed-out capability probe can leave the socket usable.
-    }
+    this.assertAttached(socket);
+    // A refused or timed-out capability probe can leave the socket usable.
+    const capabilities = await this.request<{ canonical_clarify_batch?: boolean }>(
+      "client.capabilities",
+      { server_requests: true },
+      5000,
+    ).catch(() => null);
+    this.assertAttached(socket);
+    this.clarifyBatch = capabilities?.canonical_clarify_batch === true;
     if (replayIds.length > 0) await this.replayAll();
     this.assertAttached(socket);
     if (info.heartbeat) this.startHeartbeat(generation);
@@ -172,7 +178,11 @@ export class HermesClient {
 
   submitPrompt(params: { session_id: string; profile?: string; text: string }): Promise<unknown> {
     const submissionId = globalThis.crypto.randomUUID();
-    return this.request("prompt.submit", { ...params, submission_id: submissionId });
+    return this.request("prompt.submit", {
+      ...params,
+      submission_id: submissionId,
+      ...(this.clarifyBatch ? { clarify_batch: true } : {}),
+    });
   }
 
   answer(id: string | number, result: unknown): void {

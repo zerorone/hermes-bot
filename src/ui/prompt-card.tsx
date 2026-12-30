@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { clarifyCancel, clarifyQuestions, clarifySubmit, type ShownPrompt } from "../chat/clarify";
+import {
+  clarifyCancel,
+  clarifyQuestions,
+  clarifySubmit,
+  clarifyValues,
+  type ShownPrompt,
+} from "../chat/clarify";
 import { approvalChoices, declinedValue, isVaultRequest, VAULT_ENTRY } from "../chat/native";
 import type { MessageKey } from "../i18n";
 import { CheckIcon } from "./icons";
@@ -124,8 +130,8 @@ function ClarifyCard(props: {
   const questions = clarifyQuestions(request.params);
   const locked = props.prompt.locked;
   const closed = props.prompt.status !== "open";
-  const [picked, setPicked] = useState<Record<string, string[]>>({});
-  const [other, setOther] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, string[] | string>>({});
+  const sentLocks = useRef(new Set<string>());
   const testId =
     props.prompt.status === "expired"
       ? "clarify-expired"
@@ -135,15 +141,22 @@ function ClarifyCard(props: {
 
   const choose = (qid: string, label: string, multi: boolean) => {
     if (closed || qid in locked) return;
-    const current = picked[qid] ?? [];
+    const draft = drafts[qid];
+    const current = Array.isArray(draft) ? draft : [];
     const next = multi
       ? current.includes(label)
         ? current.filter((item) => item !== label)
         : [...current, label]
       : [label];
-    setPicked((prev) => ({ ...prev, [qid]: next }));
-    // 最后一个问题一旦锁定，网关会直接结算整批。
+    setDrafts((prev) => ({ ...prev, [qid]: next }));
     if (multi) return;
+    // 最后一锁会让网关立即结算，多题至少留一题等整批提交。
+    if (
+      questions.length > 1 &&
+      questions.every((q) => q.qid === qid || q.qid in locked || sentLocks.current.has(q.qid))
+    )
+      return;
+    sentLocks.current.add(qid);
     props.onLock?.(request.id, qid, label);
     if (questions.length === 1) {
       props.onAnswer(request.id, clarifySubmit({ [qid]: label }));
@@ -157,13 +170,10 @@ function ClarifyCard(props: {
         answers[question.qid] = locked[question.qid] ?? null;
         continue;
       }
-      const typed = other[question.qid]?.trim() ?? "";
-      if (typed) answers[question.qid] = typed;
-      else if ((picked[question.qid] ?? []).length > 0) {
-        answers[question.qid] = question.multi
-          ? (picked[question.qid] ?? []).join(", ")
-          : (picked[question.qid]?.[0] ?? null);
-      } else answers[question.qid] = null;
+      const draft = drafts[question.qid] ?? [];
+      const values = typeof draft === "string" ? [draft.trim()] : draft;
+      const first = values[0] || null;
+      answers[question.qid] = question.multi && first ? JSON.stringify(values) : first;
     }
     props.onAnswer(request.id, clarifySubmit(answers));
   };
@@ -185,14 +195,11 @@ function ClarifyCard(props: {
       >
         {questions.map((question) => {
           const frozen = closed || question.qid in locked;
-          const saved = locked[question.qid] ?? "";
-          const values =
-            question.multi && !question.choices.includes(saved) ? saved.split(", ") : [saved];
-          const selected = frozen
-            ? values.every((value) => question.choices.includes(value))
-              ? values
-              : []
-            : (picked[question.qid] ?? []);
+          const draft = frozen
+            ? clarifyValues(locked[question.qid], question.multi)
+            : drafts[question.qid];
+          const selected = Array.isArray(draft) ? draft : [];
+          const custom = selected.filter((value) => !question.choices.includes(value));
           return (
             <fieldset key={question.qid} disabled={frozen}>
               <legend>{question.question}</legend>
@@ -218,19 +225,19 @@ function ClarifyCard(props: {
                 </div>
               )}
               {frozen ? (
-                selected.length ? null : saved.trim() ? (
-                  <p>{saved}</p>
-                ) : (
+                custom.length ? (
+                  <p>{custom.join(", ")}</p>
+                ) : selected.length ? null : (
                   <p className="prompt-note">{props.t("clarify.noAnswer")}</p>
                 )
               ) : (
                 <input
                   type="text"
-                  value={other[question.qid] ?? ""}
+                  value={typeof draft === "string" ? draft : ""}
                   placeholder={props.t("clarify.other")}
                   aria-label={props.t("clarify.other")}
                   onChange={(event) =>
-                    setOther((prev) => ({ ...prev, [question.qid]: event.target.value }))
+                    setDrafts((prev) => ({ ...prev, [question.qid]: event.target.value }))
                   }
                 />
               )}

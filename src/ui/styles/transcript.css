@@ -534,9 +534,11 @@
   flex: none;
   stroke-width: 1.6;
 }
+.vault-card > button.quiet {
+  grid-column: 1 / -1;
+}
 .vault-card > button.quiet,
 .vault-entry .choices button.quiet {
-  grid-column: 1 / -1;
   border: 0;
   border-radius: var(--r-pill);
   background: var(--border);

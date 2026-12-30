@@ -1382,6 +1382,53 @@ describe("useChat against the mock gateway", () => {
     await expectQuoteRecovery(dropAndReconnect);
   });
 
+  it("keeps the XMuse card by stored record even when its live id names another row", async () => {
+    await signIn();
+    const rows = await run((chat) => chat.loadHistory(""));
+    const row = rows.find((item) => item.title === "Old quote")!;
+    const other = rows.find((item) => item.id === "s-files")!;
+    await withLiveHandle(other.id, (chat) => chat.openStoredSession(row));
+    await run((chat) => chat.send("NEEDS_XMUSE_VAULT"));
+    await waitFor((chat) => chat.prompts.length > 0, "the XMuse card");
+    const answer = vi.spyOn(HermesClient.prototype, "answer");
+    const opened = vi.fn();
+    const start = mock.state.calls.length;
+    try {
+      await run((chat) => chat.openStoredSession(row, opened));
+      expect(opened).toHaveBeenCalledOnce();
+      expect(chat().sessionId).toBe(other.id);
+      expect(chat().selectedRecordId).toBe(row.id);
+      expect(answer).not.toHaveBeenCalled();
+      expect(mock.state.calls.slice(start).some((call) => call.method === "session.resume")).toBe(
+        false,
+      );
+      await run((chat) => chat.openStoredSession(other));
+      expect(answer).toHaveBeenCalledExactlyOnceWith("srq-1", { ok: true, value: null });
+      expect(chat().prompts).toEqual([]);
+      expect(chat().selectedRecordId).toBe(other.id);
+    } finally {
+      answer.mockRestore();
+    }
+  });
+
+  it("restores a stored record after disconnect without reopening its one-time card", async () => {
+    await signIn();
+    const row = await oldQuote();
+    await run((chat) => chat.openStoredSession(row));
+    await run((chat) => chat.send("NEEDS_XMUSE_VAULT"));
+    await waitFor((chat) => chat.prompts.length > 0, "the XMuse card");
+    const answer = vi.spyOn(HermesClient.prototype, "answer");
+    try {
+      await dropAndReconnect();
+      expect(chat().sessionId).toBe(row.id);
+      expect(chat().prompts).toEqual([]);
+      expect(chat().waiting).toEqual([]);
+      expect(answer).not.toHaveBeenCalled();
+    } finally {
+      answer.mockRestore();
+    }
+  });
+
   it("uses the live resume handle but reopens the stored id on the next socket", async () => {
     await signIn();
     const row = await oldQuote();
