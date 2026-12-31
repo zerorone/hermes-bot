@@ -229,8 +229,6 @@ export const ptBR = {
   "vault.entry.showKey": "Mostrar API Key",
   "vault.entry.hideKey": "Ocultar API Key",
   "vault.entry.confirm": "Salvar no cofre de credenciais",
-  "vault.entry.show": "Mostrar {field}",
-  "vault.entry.hide": "Ocultar {field}",
   "vault.entry.failed": "Não foi possível enviar as credenciais. Verifique a conexão.",
   "vault.save.title": "Salvar este acesso",
   "vault.save.lead":

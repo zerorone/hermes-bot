@@ -366,6 +366,29 @@ describe("secure prompt windows", () => {
     ]);
   });
 
+  it("restores saving when an invalid edit returns to the confirmed prefilled site", async () => {
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    const site = field("vault-entry-site");
+    const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    const save = field("vault-entry-save");
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    expect(save.disabled).toBe(false);
+    for (const bad of ["*.xxx.xxx", ""]) {
+      await type(site, bad);
+      expect(consent.checked).toBe(false);
+      expect(save.disabled).toBe(true);
+      await type(site, "https://a.example");
+      expect(consent.checked).toBe(true);
+      expect(save.disabled).toBe(false);
+    }
+    await click(save);
+    expect(answers).toEqual([
+      { ok: true, value: { origin: "https://a.example", username: "u", password: "p" } },
+    ]);
+  });
+
   it("starts unconfirmed for an empty prefill and unchecks after each origin change", async () => {
     await render(vaultEntry(), "zh-CN");
     await click(buttonNamed("添加"));
@@ -424,6 +447,22 @@ describe("secure prompt windows", () => {
     await type(field("vault-entry-name"), "x".repeat(268));
     expect(save.disabled).toBe(true);
     await type(field("vault-entry-name"), "x".repeat(267));
+    expect(save.disabled).toBe(false);
+  });
+
+  it("rejects non-printable aliases and counts the alias limit by code points", async () => {
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    const save = field("vault-entry-save");
+    for (const bad of ["line\u2028break", "zero\u200bwidth", "c1\u0085", "bell\u0007"]) {
+      await type(field("vault-entry-name"), bad);
+      expect(save.disabled).toBe(true);
+    }
+    await type(field("vault-entry-name"), "😀".repeat(268));
+    expect(save.disabled).toBe(true);
+    await type(field("vault-entry-name"), "😀".repeat(267));
     expect(save.disabled).toBe(false);
   });
 

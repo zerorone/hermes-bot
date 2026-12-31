@@ -229,8 +229,6 @@ export const en = {
   "vault.entry.showKey": "Show API Key",
   "vault.entry.hideKey": "Hide API Key",
   "vault.entry.confirm": "Save to secure credential vault",
-  "vault.entry.show": "Show {field}",
-  "vault.entry.hide": "Hide {field}",
   "vault.entry.failed": "Could not submit the credential form. Check your connection.",
   "vault.save.title": "Save this login",
   "vault.save.lead":

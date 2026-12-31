@@ -226,8 +226,6 @@ export const zhCN = {
   "vault.entry.showKey": "显示 API Key",
   "vault.entry.hideKey": "隐藏 API Key",
   "vault.entry.confirm": "保存到安全凭证存储库",
-  "vault.entry.show": "显示{field}",
-  "vault.entry.hide": "隐藏{field}",
   "vault.entry.failed": "凭证表单提交失败，请检查连接。",
   "vault.save.title": "保存此登录",
   "vault.save.lead": "密码会存入网关的凭据库供此站点使用，不会写入此对话。",

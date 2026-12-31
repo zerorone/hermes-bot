@@ -14,15 +14,11 @@ type Card = {
   replaces_origin?: string;
 };
 
-function savedOrigin(input: string): string {
-  return normalizeCardOrigin(input);
-}
+// 与服务端 plugins/xmuse-vault-cards/entry.py 的 MAX_CARD_NAME_LENGTH 对齐。
+const MAX_CARD_NAME_LENGTH = 267;
 
-function singleLine(value: string): boolean {
-  return ![...value].some((ch) => {
-    const code = ch.charCodeAt(0);
-    return code < 0x20 || code === 0x7f;
-  });
+function printable(value: string): boolean {
+  return ![...value].some((ch) => ch !== " " && /[\p{C}\p{Z}]/u.test(ch));
 }
 
 export function VaultEntry({
@@ -36,7 +32,7 @@ export function VaultEntry({
 }) {
   const [phase, setPhase] = useState<"card" | "form" | "done">("card");
   const [consent, setConsent] = useState(true);
-  const [confirmedOrigin, setConfirmedOrigin] = useState(savedOrigin(origin));
+  const [confirmedOrigin, setConfirmedOrigin] = useState(normalizeCardOrigin(origin));
   const [site, setSite] = useState(origin);
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
@@ -44,8 +40,8 @@ export function VaultEntry({
   const [key, setKey] = useState("");
   const sent = useRef(false);
   if (phase === "done") return null;
-  const prefilled = savedOrigin(origin);
-  const normalized = savedOrigin(site);
+  const prefilled = normalizeCardOrigin(origin);
+  const normalized = normalizeCardOrigin(site);
   const checked = consent && confirmedOrigin === normalized;
   const originHint = !site.trim()
     ? ""
@@ -53,7 +49,7 @@ export function VaultEntry({
       ? t("vault.entry.originNormalized").replace("{origin}", normalized)
       : t("vault.entry.originInvalid");
   const cleanName = name.trim();
-  const nameOk = cleanName.length <= 267 && singleLine(cleanName);
+  const nameOk = [...cleanName].length <= MAX_CARD_NAME_LENGTH && printable(cleanName);
   const ready = checked && !!normalized && !!username.trim() && !!password.trim() && nameOk;
   const cancel = () => {
     if (sent.current) return;
