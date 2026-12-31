@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { ShownPrompt } from "../chat/clarify";
-import { declinedValue, isVaultRequest, saveLoginAnswer } from "../chat/native";
+import { declinedValue, isVaultRequest } from "../chat/native";
 import type { MessageKey } from "../i18n";
 import { EyeIcon } from "./icons";
 import { Modal, ModalHead } from "./modal";
@@ -27,16 +27,6 @@ export function SecurePrompt(props: {
   };
   const decline = () => answer(declinedValue());
 
-  if (request.method === "vault.save_login") {
-    return (
-      <SaveLoginWindow
-        t={props.t}
-        params={request.params}
-        onSave={(identifier, password) => answer(saveLoginAnswer(identifier, password))}
-        onDecline={decline}
-      />
-    );
-  }
   if (request.method === "vault.unlock_prompt") {
     return (
       <UnlockWindow t={props.t} params={request.params} onAnswer={answer} onDecline={decline} />
@@ -142,66 +132,6 @@ export function VaultField({
 function textParam(params: Record<string, unknown>, key: string): string {
   const value = params[key];
   return typeof value === "string" ? value.trim() : "";
-}
-
-function SaveLoginWindow(props: {
-  t: (key: MessageKey) => string;
-  params: Record<string, unknown>;
-  onSave: (identifier: string, password: string) => void;
-  onDecline: () => void;
-}) {
-  const [identifier, setIdentifier] = useState("");
-  const [password, setPassword] = useState("");
-  const site = textParam(props.params, "site");
-  const origin = textParam(props.params, "origin");
-  const ready = identifier.trim().length > 0 && password.length > 0;
-  return (
-    <SecureWindow
-      testId="vault-save"
-      title={props.t("vault.save.title")}
-      closeLabel={props.t("nav.close")}
-      onClose={props.onDecline}
-      onSubmit={() => {
-        if (ready) props.onSave(identifier, password);
-      }}
-      actions={
-        <>
-          <button type="button" className="quiet" onClick={props.onDecline}>
-            {props.t("vault.save.decline")}
-          </button>
-          <button
-            className="primary"
-            type="submit"
-            disabled={!ready}
-            data-testid="vault-save-submit"
-          >
-            {props.t("vault.save.submit")}
-          </button>
-        </>
-      }
-    >
-      {site ? <p className="secure-site">{site}</p> : null}
-      {origin && origin !== site ? <p className="secure-origin">{origin}</p> : null}
-      <p className="note">{props.t("vault.save.lead")}</p>
-      <VaultField
-        label={props.t("vault.save.identifier")}
-        data-testid="vault-save-identifier"
-        autoComplete="username"
-        value={identifier}
-        onChange={(event) => setIdentifier(event.target.value)}
-      />
-      <VaultField
-        label={props.t("vault.save.password")}
-        data-testid="vault-save-password"
-        secret={{
-          show: props.t("vault.entry.showPassword"),
-          hide: props.t("vault.entry.hidePassword"),
-        }}
-        value={password}
-        onChange={(event) => setPassword(event.target.value)}
-      />
-    </SecureWindow>
-  );
 }
 
 function UnlockWindow(props: {

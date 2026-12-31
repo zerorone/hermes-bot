@@ -9,19 +9,13 @@ export const SERVER_REQUESTS = [
   "clarify",
   "sudo",
   "secret",
-  "vault.save_login",
   "vault.unlock_prompt",
   "vault.code",
 ] as const;
 
 // 仅供客户端使用，禁止直接从网关接收这个方法。
 export const VAULT_ENTRY = "vault.entry";
-const VAULT_REQUESTS = [
-  "vault.save_login",
-  "vault.unlock_prompt",
-  "vault.code",
-  VAULT_ENTRY,
-] as const;
+const VAULT_REQUESTS = ["vault.unlock_prompt", "vault.code", VAULT_ENTRY] as const;
 
 export const APPROVAL_CHOICES = ["once", "session", "always", "deny"] as const;
 
@@ -75,15 +69,6 @@ export function nativeRequest(request: ServerRequest): ServerRequest | null {
 
 export function isVaultRequest(method: string): boolean {
   return (VAULT_REQUESTS as readonly string[]).includes(method);
-}
-
-/**
- * `vault.save_login` is answered like the Desktop client: `{value}` is a JSON
- * string `{identifier, password}`. The gateway stores that pair and does not
- * show it to the model. An empty `value` is a refusal.
- */
-export function saveLoginAnswer(identifier: string, password: string): { value: string } {
-  return { value: JSON.stringify({ identifier: identifier.trim(), password }) };
 }
 
 /** `''` is how the gateway records a skipped or declined one-string prompt. */

@@ -1406,42 +1406,8 @@ describe("App against the mock gateway", () => {
     },
   );
 
-  it("answers a vault login and a secret in secure windows", async () => {
+  it("answers a secret in a secure window", async () => {
     await demoSignIn();
-    await sendChat("NEEDS_VAULT_SAVE");
-    await waitFor(() => document.querySelector("[data-testid=vault-save]") !== null, "save login");
-    expect(document.body.textContent).toContain("notes");
-    expect(document.body.textContent).toContain("http://127.0.0.1:9");
-    expect((page("vault-save-password") as HTMLInputElement).type).toBe("password");
-    expect((page("vault-save-submit") as HTMLButtonElement).disabled).toBe(true);
-    await type(page("vault-save-identifier"), "ada@example.test");
-    await type(page("vault-save-password"), "fixture-pw");
-    expect(document.body.textContent).not.toContain("fixture-pw");
-    await click(page("vault-save-submit"));
-    await waitFor(
-      () =>
-        document.querySelector("[data-testid=vault-save]") === null &&
-        text().includes("Got it: NEEDS_VAULT_SAVE"),
-      "the reply after saving",
-    );
-    expect(document.body.textContent).not.toContain("fixture-pw");
-    expect(text()).not.toContain("fixture-pw");
-    const replies = (await fetch(`${ORIGIN}/mock/replies`).then((response) =>
-      response.json(),
-    )) as Array<{ result?: { value?: string } }>;
-    const saved = replies.find(
-      (reply) =>
-        typeof reply.result?.value === "string" && reply.result.value.includes("fixture-pw"),
-    );
-    expect(JSON.parse(saved?.result?.value ?? "{}")).toEqual({
-      identifier: "ada@example.test",
-      password: "fixture-pw",
-    });
-    const calls = JSON.stringify(
-      await fetch(`${ORIGIN}/mock/calls`).then((response) => response.json()),
-    );
-    expect(calls).not.toContain("fixture-pw");
-
     await sendChat("NEEDS_SECRET");
     await waitFor(() => document.querySelector("[data-testid=secret-env]") !== null, "the secret");
     expect(page("secret-env").textContent).toBe("SERVICE_TOKEN");

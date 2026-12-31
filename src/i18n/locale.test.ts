@@ -49,11 +49,7 @@ describe("locale detection", () => {
   });
 
   it("names the vault actions in both languages", () => {
-    expect(translate("en", "vault.save.submit")).toBe("Save and sign in");
-    expect(translate("en", "vault.save.decline")).toBe("Don't save");
     expect(translate("en", "vault.unlock.decline")).toBe("Keep locked");
-    expect(translate("pt-BR", "vault.save.submit")).toBe("Salvar e entrar");
-    expect(translate("pt-BR", "vault.save.decline")).toBe("Não salvar");
     expect(translate("pt-BR", "vault.unlock.decline")).toBe("Manter bloqueado");
     expect(translate("pt-BR", "secret.env")).toBe("Variável de ambiente");
   });

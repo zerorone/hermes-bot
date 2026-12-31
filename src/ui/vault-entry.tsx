@@ -145,7 +145,7 @@ export function VaultEntry({
               <VaultField
                 label={t("vault.entry.username")}
                 data-testid="vault-entry-username"
-                placeholder={t("vault.save.identifier")}
+                placeholder={t("vault.entry.usernamePlaceholder")}
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
               />

@@ -3637,7 +3637,6 @@ async function handleRpc(ws, frame, state, answers) {
         "clarify",
         "sudo",
         "secret",
-        "vault.save_login",
         "vault.unlock_prompt",
         "vault.code",
         "plugin.request",
@@ -4222,25 +4221,11 @@ async function runTurn(ws, state, answers, row, text, clarifyBatch) {
     }
   }
 
-  if (
-    text.includes("NEEDS_VAULT_SAVE") ||
-    text.includes("NEEDS_VAULT_UNLOCK") ||
-    text.includes("NEEDS_VAULT_CODE")
-  ) {
-    const kind = text.includes("NEEDS_VAULT_SAVE")
-      ? "vault.save_login"
-      : text.includes("NEEDS_VAULT_UNLOCK")
-        ? "vault.unlock_prompt"
-        : "vault.code";
+  if (text.includes("NEEDS_VAULT_UNLOCK") || text.includes("NEEDS_VAULT_CODE")) {
+    const kind = text.includes("NEEDS_VAULT_UNLOCK") ? "vault.unlock_prompt" : "vault.code";
     const params =
-      kind === "vault.save_login"
+      kind === "vault.unlock_prompt"
         ? {
-            session_id: row.id,
-            origin: "http://127.0.0.1:9",
-            site: "notes",
-          }
-        : kind === "vault.unlock_prompt"
-          ? {
               session_id: row.id,
               backend: "notes",
               display_name: "Notes",

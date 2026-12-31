@@ -10,7 +10,7 @@ import { startMock } from "../../mock/gateway.mjs";
 import * as staging from "../attach/stage";
 import { renameProfileOnServer, sideCall } from "../bridge/link";
 import { INDICATOR_GRACE_MS } from "../chat/indicator";
-import { declinedValue, saveLoginAnswer } from "../chat/native";
+import { declinedValue } from "../chat/native";
 import { HermesClient } from "../protocol/client";
 import { RpcError } from "../protocol/frames";
 import { useChat } from "./useChat";
@@ -647,43 +647,6 @@ describe("useChat against the mock gateway", () => {
   it("accepts vault prompts and answers them without writing the secret into the chat", async () => {
     await signIn();
     await waitFor((chat) => !chat.historyPending, "history");
-
-    await run((chat) => chat.send("NEEDS_VAULT_SAVE"));
-    await waitFor(
-      (chat) => chat.prompts.some((prompt) => prompt.request.method === "vault.save_login"),
-      "the save-login prompt",
-    );
-    const save = chat().prompts.find((prompt) => prompt.request.method === "vault.save_login")!;
-    expect(save.request.params).toMatchObject({ origin: "http://127.0.0.1:9", site: "notes" });
-    await run((chat) =>
-      chat.answer(save.request.id, saveLoginAnswer("ada@example.test", "fixture-pw")),
-    );
-    expect(chat().waiting).toEqual([]);
-    expect(chat().actionError).toBe("");
-    await waitUntil(async () => {
-      const replies = (await fetch(`${ORIGIN}/mock/replies`).then((response) =>
-        response.json(),
-      )) as Array<{ result?: { value?: string } }>;
-      return replies.some((reply) => {
-        if (typeof reply.result?.value !== "string" || !reply.result.value.startsWith("{"))
-          return false;
-        const body = JSON.parse(reply.result.value) as { identifier?: string; password?: string };
-        return body.password === "fixture-pw" && body.identifier === "ada@example.test";
-      });
-    }, "the save-login reply");
-    const calls = (await fetch(`${ORIGIN}/mock/calls`).then((response) =>
-      response.json(),
-    )) as Array<{
-      method: string;
-      params: unknown;
-    }>;
-    expect(JSON.stringify(calls)).not.toContain("fixture-pw");
-    expect(JSON.stringify(chat().items)).not.toContain("fixture-pw");
-    await waitFor(
-      (chat) => messages(chat, "assistant").includes("Got it: NEEDS_VAULT_SAVE"),
-      "the reply after saving",
-    );
-    expect(messages(chat(), "assistant").join("\n")).not.toContain("fixture-pw");
 
     await fetch(`${ORIGIN}/mock/replies?clear=1`);
     await run((chat) => chat.send("NEEDS_VAULT_UNLOCK"));
