@@ -223,6 +223,7 @@ export const ptBR = {
   "vault.entry.password": "Senha",
   "vault.entry.keyOptional": "API Key (opcional)",
   "vault.entry.originNormalized": "Será salvo como {origin}",
+  "vault.entry.originInvalid": "Informe uma URL http ou https sem usuário, senha ou curinga.",
   "vault.entry.showPassword": "Mostrar senha",
   "vault.entry.hidePassword": "Ocultar senha",
   "vault.entry.showKey": "Mostrar API Key",

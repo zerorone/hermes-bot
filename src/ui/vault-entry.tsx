@@ -14,9 +14,8 @@ type Card = {
   replaces_origin?: string;
 };
 
-/** 合法网址规范成来源；其他文本按用户原文记录，便于当备注使用。 */
 function savedOrigin(input: string): string {
-  return normalizeCardOrigin(input) || input.trim();
+  return normalizeCardOrigin(input);
 }
 
 function singleLine(value: string): boolean {
@@ -48,6 +47,11 @@ export function VaultEntry({
   const prefilled = savedOrigin(origin);
   const normalized = savedOrigin(site);
   const checked = consent && confirmedOrigin === normalized;
+  const originHint = !site.trim()
+    ? ""
+    : normalized
+      ? t("vault.entry.originNormalized").replace("{origin}", normalized)
+      : t("vault.entry.originInvalid");
   const cleanName = name.trim();
   const nameOk = cleanName.length <= 267 && singleLine(cleanName);
   const ready = checked && !!normalized && !!username.trim() && !!password.trim() && nameOk;
@@ -123,13 +127,11 @@ export function VaultEntry({
                 onChange={(event) => setSite(event.target.value)}
                 hint={
                   <div
-                    className="vault-hint"
+                    className={site.trim() && !normalized ? "vault-hint error" : "vault-hint"}
                     aria-live="polite"
                     data-testid="vault-entry-origin-status"
                   >
-                    {normalized
-                      ? t("vault.entry.originNormalized").replace("{origin}", normalized)
-                      : ""}
+                    {originHint}
                   </div>
                 }
               />
@@ -177,7 +179,7 @@ export function VaultEntry({
                 checked={checked}
                 onChange={(event) => {
                   if (event.target.checked) {
-                    setConfirmedOrigin(normalized);
+                    if (normalized) setConfirmedOrigin(normalized);
                     setConsent(true);
                   } else {
                     setConsent(false);

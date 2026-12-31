@@ -222,6 +222,8 @@ export const en = {
   "vault.entry.password": "Password",
   "vault.entry.keyOptional": "API Key (optional)",
   "vault.entry.originNormalized": "Will be saved as {origin}",
+  "vault.entry.originInvalid":
+    "Enter an http or https URL without a username, password or wildcard.",
   "vault.entry.showPassword": "Show password",
   "vault.entry.hidePassword": "Hide password",
   "vault.entry.showKey": "Show API Key",

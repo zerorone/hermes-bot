@@ -452,6 +452,9 @@ button.quiet.danger-text {
 .vault-hint:empty {
   display: none;
 }
+.vault-hint.error {
+  color: var(--danger);
+}
 @media (max-width: 800px) {
   .vault-field {
     grid-template-columns: minmax(0, 1fr);

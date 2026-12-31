@@ -249,7 +249,7 @@ describe("secure prompt windows", () => {
     expect(host.querySelector("button[type=submit]")).toBeNull();
   });
 
-  it("edits a prefilled site and shows the origin that will be saved", async () => {
+  it("edits a prefilled site and rejects invalid origins without submitting", async () => {
     await render(vaultEntry("https://gogogo.xxx.xxx"), "zh-CN");
     await click(buttonNamed("添加"));
     expect(document.querySelector("h2")?.textContent).toBe("保存登录信息");
@@ -274,13 +274,44 @@ describe("secure prompt windows", () => {
     await type(field("vault-entry-username"), "u");
     await type(field("vault-entry-password"), "p");
     const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    const save = field("vault-entry-save");
+    const invalid = "请输入 http 或 https 网址，不含用户名、密码或通配符";
     for (const text of ["*.xxx.xxx", "https://user:pass@example.com", "记事的网站"]) {
       await type(site, text);
       expect(site.value).toBe(text);
-      expect(status()).toContain(text);
-      expect(field("vault-entry-save").disabled).toBe(true);
+      expect(status()).toBe(invalid);
+      expect(save.disabled).toBe(true);
       await click(consent);
-      expect(field("vault-entry-save").disabled).toBe(false);
+      expect(save.disabled).toBe(true);
+      await act(async () => {
+        save.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+    }
+    await type(site, "");
+    expect(status()).toBe("");
+    expect(save.disabled).toBe(true);
+    expect(answers).toEqual([]);
+  });
+
+  it("submits normalized origins for IDN, port and path input", async () => {
+    for (const [input, expected] of [
+      ["GoGo.xxx.xxx:8443/login", "https://gogo.xxx.xxx:8443"],
+      ["https://例子.测试/path?q=1", "https://xn--fsqu00a.xn--0zwm56d"],
+    ]) {
+      answers.length = 0;
+      await render(vaultEntry(), "zh-CN");
+      await click(buttonNamed("添加"));
+      await type(field("vault-entry-site"), input);
+      await type(field("vault-entry-username"), "u");
+      await type(field("vault-entry-password"), "p");
+      expect(document.querySelector("[data-testid=vault-entry-origin-status]")?.textContent).toBe(
+        `将保存为 ${expected}`,
+      );
+      await click(document.querySelector<HTMLInputElement>("input[type=checkbox]")!);
+      await click(field("vault-entry-save"));
+      expect(answers).toEqual([
+        { ok: true, value: { origin: expected, username: "u", password: "p" } },
+      ]);
     }
   });
 

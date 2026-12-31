@@ -220,6 +220,7 @@ export const zhCN = {
   "vault.entry.password": "密码",
   "vault.entry.keyOptional": "API Key（选填）",
   "vault.entry.originNormalized": "将保存为 {origin}",
+  "vault.entry.originInvalid": "请输入 http 或 https 网址，不含用户名、密码或通配符",
   "vault.entry.showPassword": "显示密码",
   "vault.entry.hidePassword": "隐藏密码",
   "vault.entry.showKey": "显示 API Key",
