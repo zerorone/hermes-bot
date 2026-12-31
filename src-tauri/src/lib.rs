@@ -643,6 +643,7 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(preview_server::PreviewStore::default())
         .register_uri_scheme_protocol(preview_server::SCHEME, |ctx, request| {
             ctx.app_handle()

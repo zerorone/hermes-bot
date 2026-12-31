@@ -15,6 +15,7 @@ import { isTauri } from "../bridge/link";
 import type { MessageKey } from "../i18n";
 import { gatewayRest } from "../protocol/rest";
 import { Wing } from "./app-shared";
+import { copyText } from "./clipboard";
 import { ClipboardIcon, ExternalIcon } from "./icons";
 import { openExternal } from "./open-external";
 import { UpdateStatus } from "./update-card";
@@ -73,30 +74,6 @@ function useGatewayStatus(serverUrl: string, connected: boolean): GatewayLoad {
     };
   }, [serverUrl, connected]);
   return load;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    // Some webviews refuse the async clipboard. Fall back to a hidden field.
-    const field = document.createElement("textarea");
-    field.value = text;
-    field.setAttribute("readonly", "");
-    field.style.position = "fixed";
-    field.style.opacity = "0";
-    document.body.append(field);
-    field.select();
-    let copied: boolean;
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      copied = false;
-    }
-    field.remove();
-    return copied;
-  }
 }
 
 /**
