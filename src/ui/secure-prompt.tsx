@@ -1,8 +1,9 @@
-import { useId, useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { ShownPrompt } from "../chat/clarify";
 import { declinedValue, isVaultRequest, saveLoginAnswer } from "../chat/native";
 import type { MessageKey } from "../i18n";
+import { EyeIcon } from "./icons";
 import { Modal, ModalHead } from "./modal";
 
 /**
@@ -94,6 +95,50 @@ export function SecureWindow(props: {
   );
 }
 
+export function VaultField({
+  label,
+  hint,
+  secret,
+  ...input
+}: Omit<ComponentProps<"input">, "type"> & {
+  label: string;
+  hint?: ReactNode;
+  secret?: { show: string; hide: string };
+}) {
+  const id = useId();
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="vault-field">
+      <label htmlFor={id}>{label}</label>
+      <div className="vault-control">
+        <input
+          id={id}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          {...input}
+          type={secret && !visible ? "password" : "text"}
+          className={secret ? "has-eye" : undefined}
+        />
+        {secret && (
+          <button
+            type="button"
+            className="ghost vault-eye"
+            aria-label={visible ? secret.hide : secret.show}
+            aria-pressed={visible}
+            aria-controls={id}
+            onClick={() => setVisible(!visible)}
+          >
+            <EyeIcon crossed={visible} />
+          </button>
+        )}
+        {hint}
+      </div>
+    </div>
+  );
+}
+
 function textParam(params: Record<string, unknown>, key: string): string {
   const value = params[key];
   return typeof value === "string" ? value.trim() : "";
@@ -138,32 +183,23 @@ function SaveLoginWindow(props: {
       {site ? <p className="secure-site">{site}</p> : null}
       {origin && origin !== site ? <p className="secure-origin">{origin}</p> : null}
       <p className="note">{props.t("vault.save.lead")}</p>
-      <label>
-        {props.t("vault.save.identifier")}
-        <input
-          type="text"
-          autoComplete="username"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          data-testid="vault-save-identifier"
-          value={identifier}
-          onChange={(event) => setIdentifier(event.target.value)}
-        />
-      </label>
-      <label>
-        {props.t("vault.save.password")}
-        <input
-          type="password"
-          autoComplete="off"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          data-testid="vault-save-password"
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-        />
-      </label>
+      <VaultField
+        label={props.t("vault.save.identifier")}
+        data-testid="vault-save-identifier"
+        autoComplete="username"
+        value={identifier}
+        onChange={(event) => setIdentifier(event.target.value)}
+      />
+      <VaultField
+        label={props.t("vault.save.password")}
+        data-testid="vault-save-password"
+        secret={{
+          show: props.t("vault.entry.showPassword"),
+          hide: props.t("vault.entry.hidePassword"),
+        }}
+        value={password}
+        onChange={(event) => setPassword(event.target.value)}
+      />
     </SecureWindow>
   );
 }

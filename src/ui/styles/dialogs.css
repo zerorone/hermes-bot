@@ -343,17 +343,15 @@ button.quiet.danger-text {
   width: min(440px, 100%);
   max-height: 100%;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
   border-radius: 24px;
   --modal-pad: clamp(16px, 4vw, 24px);
   padding: var(--modal-pad);
 }
 .vault-entry h2 {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
+  margin: 0;
+  text-align: start;
   font-size: var(--fs-h2);
 }
 .vault-entry .modal-close {
@@ -370,48 +368,98 @@ button.quiet.danger-text {
     top: auto;
   }
 }
-.entry-fields {
-  padding-inline: 16px;
+.vault-entry-body {
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  padding-inline: 2px;
+}
+.vault-entry-body > .note {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+.vault-group {
+  border: 0;
+  margin: 0;
+  padding: 4px 14px;
+  min-inline-size: 0;
+  display: grid;
   border-radius: var(--r-lg);
   background: var(--bg-2);
 }
-.entry-field {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 2px 8px;
-  padding-block: 9px;
-}
-.entry-field + .entry-field {
-  border-top: 1px solid var(--border);
-}
-.entry-field label,
-.entry-field span {
-  font-size: var(--fs-xs);
+.vault-group legend {
+  padding: 0 4px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
   color: var(--text-muted);
 }
-.entry-field input,
-.entry-field output {
-  grid-column: 1;
-  min-height: 24px;
-  color: var(--text);
-  font-size: var(--fs-base);
-  overflow-wrap: anywhere;
+.vault-field {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  gap: 8px 12px;
+  padding-block: 9px;
 }
-.entry-field input {
+.vault-field + .vault-field {
+  border-top: 1px solid var(--border);
+}
+.vault-field > label {
+  padding-top: 11px;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+.vault-control {
+  position: relative;
+  display: grid;
+  gap: 4px;
   min-width: 0;
-  border: 0;
-  border-radius: var(--r-xs);
-  padding: 0;
-  background: transparent;
 }
-.entry-field .ghost {
-  grid-area: 1 / 2 / 3 / 3;
-  width: 40px;
+.vault-control input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  padding: 8px 10px;
+  color: var(--text);
+}
+.vault-control input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.vault-control input.has-eye {
+  padding-right: 44px;
+}
+.vault-eye {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 44px;
   height: 44px;
   display: grid;
   place-items: center;
   color: var(--text-muted);
+  border-radius: var(--r-md);
+}
+.vault-hint {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.vault-hint:empty {
+  display: none;
+}
+@media (max-width: 800px) {
+  .vault-field {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .vault-field > label {
+    padding-top: 0;
+  }
 }
 .vault-entry .check input {
   width: 18px;
@@ -430,7 +478,7 @@ button.quiet.danger-text {
   border: 0;
   border-radius: var(--r-pill);
   min-height: 44px;
-  background: #2563d8;
+  background: var(--accent);
   color: var(--on-accent);
   font-weight: 600;
 }
@@ -439,7 +487,7 @@ button.quiet.danger-text {
     background: var(--border);
   }
   .vault-entry .choices button.primary:enabled:hover {
-    background: #1d4eb1;
+    filter: brightness(0.92);
   }
 }
 .secure-form .secure-site,

@@ -517,7 +517,7 @@
   overflow-wrap: anywhere;
 }
 .vault-card {
-  width: min(100%, 312px);
+  width: min(100%, 280px);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;

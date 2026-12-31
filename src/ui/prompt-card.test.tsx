@@ -249,11 +249,171 @@ describe("secure prompt windows", () => {
     expect(host.querySelector("button[type=submit]")).toBeNull();
   });
 
+  it("edits a prefilled site and shows the origin that will be saved", async () => {
+    await render(vaultEntry("https://gogogo.xxx.xxx"), "zh-CN");
+    await click(buttonNamed("添加"));
+    expect(document.querySelector("h2")?.textContent).toBe("保存登录信息");
+    const site = field("vault-entry-site");
+    expect(site.tagName).toBe("INPUT");
+    expect(site.type).toBe("text");
+    expect(site.getAttribute("inputmode")).toBe("url");
+    expect(site.readOnly).toBe(false);
+    expect(site.value).toBe("https://gogogo.xxx.xxx");
+    const status = () =>
+      document.querySelector("[data-testid=vault-entry-origin-status]")?.textContent ?? "";
+    expect(status()).toContain("https://gogogo.xxx.xxx");
+    expect(field("vault-entry-name")).toBeTruthy();
+    expect(document.body.textContent).toContain("名称会显示在列表");
+    expect(document.body.textContent).toContain("网站");
+    expect(document.body.textContent).toContain("登录信息");
+
+    await type(site, "GoGo.xxx.xxx:8443/login");
+    expect(site.value).toBe("GoGo.xxx.xxx:8443/login");
+    expect(status()).toContain("https://gogo.xxx.xxx:8443");
+
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    for (const text of ["*.xxx.xxx", "https://user:pass@example.com", "记事的网站"]) {
+      await type(site, text);
+      expect(site.value).toBe(text);
+      expect(status()).toContain(text);
+      expect(field("vault-entry-save").disabled).toBe(true);
+      await click(consent);
+      expect(field("vault-entry-save").disabled).toBe(false);
+    }
+  });
+
+  it("binds consent to the origin and requires confirming a changed prefilled site", async () => {
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    const site = field("vault-entry-site");
+    const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    const save = field("vault-entry-save");
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    expect(consent.checked).toBe(true);
+    expect(save.disabled).toBe(false);
+
+    await type(site, "https://b.example");
+    expect(consent.checked).toBe(false);
+    expect(save.disabled).toBe(true);
+    await click(consent);
+    expect(consent.checked).toBe(true);
+    expect(save.disabled).toBe(false);
+    await type(site, "https://a.example");
+    expect(consent.checked).toBe(false);
+    expect(save.disabled).toBe(true);
+    await click(consent);
+    await click(save);
+    expect(answers).toEqual([
+      { ok: true, value: { origin: "https://a.example", username: "u", password: "p" } },
+    ]);
+  });
+
+  it("sends replaces_origin only when a changed prefilled site was confirmed again", async () => {
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    await type(field("vault-entry-site"), "https://b.example");
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    const save = field("vault-entry-save");
+    expect(save.disabled).toBe(true);
+    await click(consent);
+    await click(save);
+    expect(answers).toEqual([
+      {
+        ok: true,
+        value: {
+          origin: "https://b.example",
+          username: "u",
+          password: "p",
+          replaces_origin: "https://a.example",
+        },
+      },
+    ]);
+  });
+
+  it("starts unconfirmed for an empty prefill and unchecks after each origin change", async () => {
+    await render(vaultEntry(), "zh-CN");
+    await click(buttonNamed("添加"));
+    const site = field("vault-entry-site");
+    const consent = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    const save = field("vault-entry-save");
+    expect(consent.checked).toBe(true);
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    await type(site, "https://a.example");
+    expect(consent.checked).toBe(false);
+    expect(save.disabled).toBe(true);
+    await click(consent);
+    expect(save.disabled).toBe(false);
+    await type(site, "https://b.example");
+    expect(consent.checked).toBe(false);
+    expect(save.disabled).toBe(true);
+    await click(consent);
+    await click(save);
+    expect(answers).toEqual([
+      { ok: true, value: { origin: "https://b.example", username: "u", password: "p" } },
+    ]);
+  });
+
+  it("sends a trimmed alias only when it has content", async () => {
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    await type(field("vault-entry-name"), "  Work login  ");
+    await click(field("vault-entry-save"));
+    expect(answers).toEqual([
+      {
+        ok: true,
+        value: { origin: "https://a.example", username: "u", password: "p", name: "Work login" },
+      },
+    ]);
+
+    answers.length = 0;
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    await type(field("vault-entry-name"), "   ");
+    await click(field("vault-entry-save"));
+    expect(answers).toEqual([
+      { ok: true, value: { origin: "https://a.example", username: "u", password: "p" } },
+    ]);
+
+    answers.length = 0;
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    const save = field("vault-entry-save");
+    await type(field("vault-entry-name"), "x".repeat(268));
+    expect(save.disabled).toBe(true);
+    await type(field("vault-entry-name"), "x".repeat(267));
+    expect(save.disabled).toBe(false);
+  });
+
+  it("submits once even when save is clicked twice in the same tick", async () => {
+    await render(vaultEntry("https://a.example"), "zh-CN");
+    await click(buttonNamed("添加"));
+    await type(field("vault-entry-username"), "u");
+    await type(field("vault-entry-password"), "p");
+    const save = field("vault-entry-save");
+    await act(async () => {
+      save.click();
+      save.click();
+    });
+    expect(answers).toHaveLength(1);
+  });
+
   it("keeps the two secrets independently masked and requires a valid site and consent", async () => {
     await render(vaultEntry(), "zh-CN");
     expect(host.textContent).toContain("安全存储");
     await click(buttonNamed("添加"));
-    expect(document.querySelector("h2")?.textContent).toBe("安全凭证存储库");
+    expect(document.querySelector("h2")?.textContent).toBe("保存登录信息");
     const save = buttonNamed("保存");
     const site = field("vault-entry-site");
     const username = field("vault-entry-username");
@@ -268,11 +428,14 @@ describe("secure prompt windows", () => {
       document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
     await click(eye("显示密码"));
     expect([password.type, key.type]).toEqual(["text", "password"]);
-    await click(eye("显示APIKEY"));
+    await click(eye("显示 API Key"));
     await click(eye("隐藏密码"));
     expect([password.type, key.type]).toEqual(["password", "text"]);
     await type(site, "GoGo.xxx.xxx:8443/login");
     expect(document.body.textContent).toContain("https://gogo.xxx.xxx:8443");
+    expect(consent.checked).toBe(false);
+    await click(consent);
+    expect(consent.checked).toBe(true);
     await type(username, " fixture-user ");
     expect(save.disabled).toBe(true);
     await type(password, "   ");
@@ -283,16 +446,13 @@ describe("secure prompt windows", () => {
     await type(username, "   ");
     expect(save.disabled).toBe(true);
     await type(username, " fixture-user ");
-    await type(site, "*.xxx.xxx");
-    expect(save.disabled).toBe(true);
-    await type(site, "GoGo.xxx.xxx:8443/login");
     await click(consent);
     expect(save.disabled).toBe(true);
     await act(async () => {
       save.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
     expect(answers).toEqual([]);
-    expect(document.body.innerHTML).not.toContain("fixture-");
+    expect(document.body.textContent).not.toContain("fixture-");
     await click(consent);
     await click(save);
     expect(answers).toEqual([
@@ -327,9 +487,37 @@ describe("secure prompt windows", () => {
       }
       expect(answers).toEqual([{ ok: true, value: null }]);
       expect(document.querySelector("[role=dialog]")).toBeNull();
-      expect([password.value, key.value]).toEqual(["", ""]);
+      expect([password.isConnected, key.isConnected]).toEqual([false, false]);
+      expect(document.body.textContent).not.toContain("fixture-");
     },
   );
+
+  it("keeps the old save-login bound to the page with only identifier, password and a password eye", async () => {
+    await render(
+      shown("vault.save_login", { origin: "http://127.0.0.1:9", site: "notes" }),
+      "zh-CN",
+    );
+    expect(document.querySelectorAll("[data-testid=vault-save] input")).toHaveLength(2);
+    expect(document.querySelector("[data-testid=vault-entry-name]")).toBeNull();
+    expect(document.querySelector("[data-testid=vault-save-name]")).toBeNull();
+    expect(document.querySelector("[data-testid=vault-save-key]")).toBeNull();
+    expect(document.body.textContent).not.toContain("API Key");
+    const password = field("vault-save-password");
+    const eye = document.querySelector<HTMLButtonElement>('[aria-label="显示密码"]')!;
+    expect(eye.getAttribute("aria-pressed")).toBe("false");
+    expect(eye.getAttribute("aria-controls")).toBe(password.id);
+    await click(eye);
+    expect(password.type).toBe("text");
+    expect(document.querySelector('[aria-label="隐藏密码"]')?.getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    await type(field("vault-save-identifier"), "ada@example.test");
+    await type(password, "fixture-pw");
+    await click(field("vault-save-submit"));
+    expect(answers).toEqual([
+      { value: JSON.stringify({ identifier: "ada@example.test", password: "fixture-pw" }) },
+    ]);
+  });
 
   it("saves a login as identifier and password JSON, and a refusal is an empty value", async () => {
     await render(shown("vault.save_login", { origin: "http://127.0.0.1:9", site: "notes" }));

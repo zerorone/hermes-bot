@@ -1,48 +1,29 @@
-import { useId, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { useRef, useState } from "react";
 import type { MessageKey } from "../i18n";
 import { normalizeCardOrigin } from "../vault/vault";
-import { EyeIcon, ShieldLockIcon } from "./icons";
-import { SecureWindow } from "./secure-prompt";
+import { ShieldLockIcon } from "./icons";
+import { SecureWindow, VaultField } from "./secure-prompt";
 
 type Translate = (key: MessageKey) => string;
-type Card = { origin: string; username: string; password: string; token_key?: string };
+type Card = {
+  origin: string;
+  username: string;
+  password: string;
+  token_key?: string;
+  name?: string;
+  replaces_origin?: string;
+};
 
-function EntryField({
-  t,
-  label,
-  secret,
-  ...input
-}: ComponentProps<"input"> & { t: Translate; label: string; secret?: boolean }) {
-  const id = useId();
-  const [visible, setVisible] = useState(false);
-  return (
-    <div className="entry-field">
-      <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        type={secret && !visible ? "password" : "text"}
-        autoComplete="off"
-        autoCorrect="off"
-        autoCapitalize="none"
-        spellCheck={false}
-        {...input}
-      />
-      {secret && (
-        <button
-          type="button"
-          className="ghost"
-          aria-label={t(visible ? "vault.entry.hide" : "vault.entry.show").replace(
-            "{field}",
-            label,
-          )}
-          aria-controls={id}
-          onClick={() => setVisible(!visible)}
-        >
-          <EyeIcon crossed={visible} />
-        </button>
-      )}
-    </div>
-  );
+/** 合法网址规范成来源；其他文本按用户原文记录，便于当备注使用。 */
+function savedOrigin(input: string): string {
+  return normalizeCardOrigin(input) || input.trim();
+}
+
+function singleLine(value: string): boolean {
+  return ![...value].some((ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 0x20 || code === 0x7f;
+  });
 }
 
 export function VaultEntry({
@@ -56,31 +37,37 @@ export function VaultEntry({
 }) {
   const [phase, setPhase] = useState<"card" | "form" | "done">("card");
   const [consent, setConsent] = useState(true);
+  const [confirmedOrigin, setConfirmedOrigin] = useState(savedOrigin(origin));
   const [site, setSite] = useState(origin);
-  const [filled, setFilled] = useState(false);
-  const username = useRef<HTMLInputElement>(null);
-  const password = useRef<HTMLInputElement>(null);
-  const key = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    const form = username.current?.form;
-    return () => form?.reset();
-  }, [phase]);
+  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [key, setKey] = useState("");
+  const sent = useRef(false);
   if (phase === "done") return null;
+  const prefilled = savedOrigin(origin);
+  const normalized = savedOrigin(site);
+  const checked = consent && confirmedOrigin === normalized;
+  const cleanName = name.trim();
+  const nameOk = cleanName.length <= 267 && singleLine(cleanName);
+  const ready = checked && !!normalized && !!username.trim() && !!password.trim() && nameOk;
   const cancel = () => {
+    if (sent.current) return;
+    sent.current = true;
     setPhase("done");
     onAnswer(null);
   };
-  const ready = consent && filled && !!site;
-  const complete = () => !!username.current?.value.trim() && !!password.current?.value.trim();
   const submit = () => {
-    if (!ready || !complete()) return;
+    if (!ready || sent.current) return;
+    sent.current = true;
     setPhase("done");
-    const token = key.current!.value;
     onAnswer({
-      origin: site,
-      username: username.current!.value.trim(),
-      password: password.current!.value,
-      ...(token.trim() ? { token_key: token } : {}),
+      origin: normalized,
+      username: username.trim(),
+      password,
+      ...(key.trim() ? { token_key: key } : {}),
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(prefilled && normalized !== prefilled ? { replaces_origin: prefilled } : {}),
     });
   };
 
@@ -103,12 +90,7 @@ export function VaultEntry({
         <SecureWindow
           testId="vault-entry"
           className="vault-entry"
-          title={
-            <>
-              <ShieldLockIcon />
-              {t("vault.entry.title")}
-            </>
-          }
+          title={t("vault.entry.title")}
           closeLabel={t("nav.close")}
           onClose={cancel}
           onSubmit={submit}
@@ -128,62 +110,83 @@ export function VaultEntry({
             </>
           }
         >
-          <div className="entry-fields" onInput={() => setFilled(complete())}>
-            {origin ? (
-              <label className="entry-field">
-                <span>{t("vault.entry.site")}</span>
-                <output data-testid="vault-entry-site">{origin}</output>
-              </label>
-            ) : (
-              <EntryField
-                t={t}
+          <div className="vault-entry-body">
+            <p className="note">{t("vault.entry.lead")}</p>
+            <fieldset className="vault-group">
+              <legend>{t("vault.entry.websiteGroup")}</legend>
+              <VaultField
                 label={t("vault.entry.site")}
                 data-testid="vault-entry-site"
-                required
                 inputMode="url"
                 placeholder={t("passwords.sitePlaceholder")}
-                onChange={(event) => setSite(normalizeCardOrigin(event.target.value))}
+                value={site}
+                onChange={(event) => setSite(event.target.value)}
+                hint={
+                  <div
+                    className="vault-hint"
+                    aria-live="polite"
+                    data-testid="vault-entry-origin-status"
+                  >
+                    {normalized
+                      ? t("vault.entry.originNormalized").replace("{origin}", normalized)
+                      : ""}
+                  </div>
+                }
               />
-            )}
-            <EntryField
-              t={t}
-              label={t("vault.entry.username")}
-              data-testid="vault-entry-username"
-              placeholder={t("vault.save.identifier")}
-              ref={username}
-              required
-            />
-            <EntryField
-              t={t}
-              label={t("vault.save.password")}
-              data-testid="vault-entry-password"
-              placeholder={t("vault.entry.passwordPlaceholder")}
-              ref={password}
-              secret
-              required
-            />
-            <EntryField
-              t={t}
-              label="APIKEY"
-              data-testid="vault-entry-key"
-              ref={key}
-              secret
-              placeholder={t("vault.entry.optional")}
-            />
+              <VaultField
+                label={t("vault.entry.nameOptional")}
+                data-testid="vault-entry-name"
+                placeholder={t("vault.entry.name")}
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                hint={<div className="vault-hint">{t("vault.entry.nameHint")}</div>}
+              />
+            </fieldset>
+            <fieldset className="vault-group">
+              <legend>{t("vault.entry.loginGroup")}</legend>
+              <VaultField
+                label={t("vault.entry.username")}
+                data-testid="vault-entry-username"
+                placeholder={t("vault.save.identifier")}
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+              />
+              <VaultField
+                label={t("vault.entry.password")}
+                data-testid="vault-entry-password"
+                placeholder={t("vault.entry.passwordPlaceholder")}
+                secret={{
+                  show: t("vault.entry.showPassword"),
+                  hide: t("vault.entry.hidePassword"),
+                }}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+              <VaultField
+                label={t("vault.entry.keyOptional")}
+                data-testid="vault-entry-key"
+                placeholder={t("vault.entry.optional")}
+                secret={{ show: t("vault.entry.showKey"), hide: t("vault.entry.hideKey") }}
+                value={key}
+                onChange={(event) => setKey(event.target.value)}
+              />
+            </fieldset>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={(event) => {
+                  if (event.target.checked) {
+                    setConfirmedOrigin(normalized);
+                    setConsent(true);
+                  } else {
+                    setConsent(false);
+                  }
+                }}
+              />
+              {t("vault.entry.confirm")}
+            </label>
           </div>
-          {!origin && (
-            <p className="secure-origin" aria-live="polite">
-              {site || t("passwords.problem.origin")}
-            </p>
-          )}
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={consent}
-              onChange={(event) => setConsent(event.target.checked)}
-            />
-            {t("vault.entry.confirm")}
-          </label>
         </SecureWindow>
       )}
     </article>
