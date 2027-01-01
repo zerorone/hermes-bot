@@ -155,9 +155,6 @@ html.android .composer {
   position: relative;
 }
 .assistant-row .msg-actions {
-  position: absolute;
-  top: 4px;
-  right: -34px;
   opacity: 0;
   pointer-events: none;
 }

@@ -260,9 +260,20 @@ function MessageBubble(props: {
       </details>
     );
   }
-  if (props.item.role === "user") {
-    const { cell, item } = props;
-    const active = cell?.id === item.id;
+  const { item } = props;
+  const cell = item.role === "assistant" && !shown.trim() ? undefined : props.cell;
+  const active = cell?.id === item.id;
+  const copyButton = cell && (
+    <CellCopyButton
+      key={cell.scope}
+      t={props.t}
+      text={shown}
+      state={active ? cell.state : "idle"}
+      onFocus={() => cell.focus(item.id)}
+      onResult={(ok) => cell.result(item.id, ok)}
+    />
+  );
+  if (item.role === "user") {
     return (
       <div
         className={`msg-wrap bubble user${tight}`}
@@ -273,24 +284,17 @@ function MessageBubble(props: {
         {quoteBlock}
         {shown}
         <FileCards t={props.t} files={files} serverUrl={props.serverUrl} profile={props.profile} />
-        {cell && (
-          <CellCopyButton
-            key={cell.scope}
-            t={props.t}
-            text={shown}
-            state={active ? cell.state : "idle"}
-            onFocus={() => cell.focus(item.id)}
-            onResult={(ok) => cell.result(item.id, ok)}
-          />
-        )}
+        {copyButton}
       </div>
     );
   }
-  const who = props.item.actor;
+  const who = item.actor;
   return (
     <div
       className={`assistant-wrap${tight}${speaking ? " is-speaking" : ""}`}
-      data-message-id={props.item.id}
+      data-message-id={item.id}
+      data-cell-id={cell && item.id}
+      data-active={active || undefined}
     >
       {who && !props.tight ? (
         <div className="bubble-who">
@@ -343,20 +347,25 @@ function MessageBubble(props: {
             profile={props.item.handle || props.profile}
           />
         </article>
-        {replyOk ? (
-          <span className="msg-actions">
-            <button
-              type="button"
-              data-testid="reply"
-              aria-label={props.t("reply.action")}
-              title={props.t("reply.action")}
-              onClick={replyTo}
-            >
-              <ReplyIcon />
-            </button>
-            {speakButton}
+        {(replyOk || cell) && (
+          <span className="msg-tools">
+            {replyOk && (
+              <span className="msg-actions">
+                <button
+                  type="button"
+                  data-testid="reply"
+                  aria-label={props.t("reply.action")}
+                  title={props.t("reply.action")}
+                  onClick={replyTo}
+                >
+                  <ReplyIcon />
+                </button>
+                {speakButton}
+              </span>
+            )}
+            {copyButton}
           </span>
-        ) : null}
+        )}
       </div>
       {speakButton ? <div className="msg-touch-actions">{speakButton}</div> : null}
       <FileCards
@@ -481,6 +490,7 @@ export function Transcript(props: {
               >
                 {mode === "answer" || mode === "both" ? (
                   <MessageBubble
+                    cell={cell}
                     t={props.t}
                     item={item}
                     tight={tight}

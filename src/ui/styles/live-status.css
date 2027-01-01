@@ -1,6 +1,8 @@
 /* Assistant row, transcript tail and the live status line. */
 .assistant-row {
-  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
