@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { translate, type MessageKey } from "../i18n";
-import { CellCopyButton } from "./cell-copy";
+import { CellCopyButton, useActiveCell } from "./cell-copy";
 import { copyText } from "./clipboard";
 import { CheckIcon, ClipboardIcon } from "./icons";
 
@@ -98,5 +98,62 @@ describe("CellCopyButton", () => {
     act(() => button().focus());
     expect(onFocus).toHaveBeenCalledOnce();
     expect(copyText).not.toHaveBeenCalled();
+  });
+});
+
+describe("useActiveCell", () => {
+  let root: Root;
+  let cell: ReturnType<typeof useActiveCell>;
+
+  function Probe() {
+    cell = useActiveCell("chat", [{ id: "a" }, { id: "b" }]);
+    return null;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    root = createRoot(document.createElement("div"));
+    act(() => root.render(<Probe />));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  });
+
+  it("keeps the focused cell active and resets feedback 1.6s after the latest result", () => {
+    act(() => cell.focus("a"));
+    act(() => cell.result("a", true));
+    act(() => cell.focus("a"));
+    expect(cell.id).toBe("a");
+    expect(cell.state).toBe("copied");
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    act(() => cell.result("a", true));
+    act(() => {
+      vi.advanceTimersByTime(1599);
+    });
+    expect(cell.state).toBe("copied");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(cell.state).toBe("idle");
+    expect(cell.id).toBe("a");
+  });
+
+  it("cancels feedback on switch and unmount, and ignores a late result after reopening", () => {
+    act(() => cell.focus("a"));
+    act(() => cell.result("a", false));
+    const pending = cell.result;
+    act(() => cell.focus("b"));
+    expect(cell.state).toBe("idle");
+    expect(vi.getTimerCount()).toBe(0);
+    act(() => cell.focus("a"));
+    act(() => pending("a", true));
+    expect(cell.state).toBe("idle");
+    act(() => cell.result("a", true));
+    act(() => root.render(null));
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

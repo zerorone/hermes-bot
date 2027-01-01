@@ -760,6 +760,7 @@ export function App() {
                   ) : (
                     <Transcript
                       t={t}
+                      scope={documentScopeKey}
                       items={chat.items}
                       pending={chat.historyPending}
                       prompts={chat.prompts}

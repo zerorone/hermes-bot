@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import type { MessageKey } from "../i18n";
 import { copyText } from "./clipboard";
 import { CheckIcon, ClipboardIcon } from "./icons";
@@ -9,10 +9,57 @@ const labels = {
   failed: "chat.copyFailed",
 } as const;
 
+type CopyState = keyof typeof labels;
+
+export function useActiveCell(scope: string, items: readonly { id: string }[]) {
+  const [active, setActive] = useState<{
+    cell: { scope: string; id: string };
+    state: CopyState;
+  } | null>(null);
+  const cell = active?.cell;
+  if (cell && (cell.scope !== scope || !items.some((item) => item.id === cell.id))) {
+    setActive(null);
+  }
+
+  useEffect(() => {
+    if (!active || active.state === "idle") return;
+    const timer = setTimeout(() => {
+      setActive((current) => (current === active ? { ...active, state: "idle" } : current));
+    }, 1600);
+    return () => clearTimeout(timer);
+  }, [active]);
+
+  function focus(id: string) {
+    if (cell?.id !== id) setActive({ cell: { scope, id }, state: "idle" });
+  }
+
+  function onClick(event: MouseEvent) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('a, button, input, select, textarea, [role="button"]')) return;
+    if (window.getSelection()?.toString()) return;
+    const id = target.closest<HTMLElement>("[data-cell-id]")?.dataset.cellId;
+    if (id == null || id === cell?.id) setActive(null);
+    else focus(id);
+  }
+
+  function result(id: string, ok: boolean) {
+    if (cell?.id !== id) return;
+    // A pending write may finish after the same row has been reopened.
+    setActive((current) =>
+      current?.cell === cell ? { cell, state: ok ? "copied" : "failed" } : current,
+    );
+  }
+
+  const state = active?.state ?? "idle";
+  const announcement = state === "idle" ? null : labels[state];
+  return { scope, id: cell?.id ?? null, state, announcement, onClick, focus, result };
+}
+
 export function CellCopyButton(props: {
   t: (key: MessageKey) => string;
   text: string;
-  state: "idle" | "copied" | "failed";
+  state: CopyState;
   onResult: (ok: boolean) => void;
   onFocus?: () => void;
 }) {

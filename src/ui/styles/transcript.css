@@ -74,6 +74,7 @@
   flex-direction: column;
 }
 .transcript {
+  --cell-slot: 34px;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -135,6 +136,49 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.msg-wrap > .cell-copy {
+  position: absolute;
+  top: 50%;
+  left: calc(-1 * var(--cell-slot));
+  transform: translateY(-50%);
+}
+.cell-copy {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease-out;
+}
+[data-active="true"] .cell-copy,
+.cell-copy:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+.cell-copy button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+}
+.cell-copy[data-state="copied"] button {
+  color: var(--success-text);
+}
+.cell-copy[data-state="failed"] button {
+  color: var(--danger);
+}
+@media (hover: hover) {
+  .cell-copy button:hover {
+    background: var(--bg-2);
+  }
+}
+@media (prefers-reduced-motion: reduce), (hover: none) {
+  .cell-copy {
+    transition: none;
+  }
 }
 /* 6px column gap + 2px leaves about 8px between the same author.
    A different author keeps the larger margin above. */

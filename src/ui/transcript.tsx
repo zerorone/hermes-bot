@@ -10,6 +10,7 @@ import type { MessageKey } from "../i18n";
 import { coarsePointer } from "./pointer";
 import { ArrowDownIcon, ReplyIcon, SpeakerIcon } from "./icons";
 import { useSpeech } from "./speech-context";
+import { CellCopyButton, useActiveCell } from "./cell-copy";
 import { FileCards } from "./files-view";
 import { AssistantContent } from "./directives-view";
 import { PromptCard } from "./prompt-card";
@@ -183,6 +184,7 @@ function revealMessage(id: string) {
 function MessageBubble(props: {
   t: (key: MessageKey) => string;
   item: TimelineItem;
+  cell?: ReturnType<typeof useActiveCell>;
   tight?: boolean;
   serverUrl: string;
   profile: string;
@@ -259,11 +261,28 @@ function MessageBubble(props: {
     );
   }
   if (props.item.role === "user") {
+    const { cell, item } = props;
+    const active = cell?.id === item.id;
     return (
-      <div className={`msg-wrap bubble user${tight}`} data-message-id={props.item.id}>
+      <div
+        className={`msg-wrap bubble user${tight}`}
+        data-message-id={item.id}
+        data-cell-id={cell && item.id}
+        data-active={active || undefined}
+      >
         {quoteBlock}
         {shown}
         <FileCards t={props.t} files={files} serverUrl={props.serverUrl} profile={props.profile} />
+        {cell && (
+          <CellCopyButton
+            key={cell.scope}
+            t={props.t}
+            text={shown}
+            state={active ? cell.state : "idle"}
+            onFocus={() => cell.focus(item.id)}
+            onResult={(ok) => cell.result(item.id, ok)}
+          />
+        )}
       </div>
     );
   }
@@ -352,6 +371,7 @@ function MessageBubble(props: {
 
 export function Transcript(props: {
   t: (key: MessageKey) => string;
+  scope: string;
   items: ReturnType<typeof useChat>["items"];
   pending: boolean;
   prompts: ShownPrompt[];
@@ -382,6 +402,12 @@ export function Transcript(props: {
     props.bindJump(() => stick.jump("auto"));
   });
   const messages = props.items.filter((item) => item.kind === "message");
+  const cell = useActiveCell(props.scope, messages);
+  const announcement = (
+    <span className="sr-only" role="status" aria-live="polite">
+      {cell.announcement && props.t(cell.announcement)}
+    </span>
+  );
   const statusOn =
     (props.unified != null && props.unified.visual !== "idle") ||
     props.slots.length > 0 ||
@@ -395,6 +421,7 @@ export function Transcript(props: {
       <div className="transcript-wrap">
         <div className="transcript" data-testid="message-list">
           <HistorySkeleton />
+          {announcement}
         </div>
       </div>
     );
@@ -406,6 +433,7 @@ export function Transcript(props: {
         <Wing />
         <h2>{props.t("chat.emptyTitle")}</h2>
         <p>{props.t("chat.emptyBody")}</p>
+        {announcement}
       </div>
     );
   }
@@ -428,6 +456,7 @@ export function Transcript(props: {
       <div
         className="transcript"
         data-testid="message-list"
+        onClick={cell.onClick}
         ref={stick.ref}
         onScroll={stick.onScroll}
         onWheel={stick.onUserScroll}
@@ -474,6 +503,7 @@ export function Transcript(props: {
             return (
               <MessageBubble
                 key={item.id}
+                cell={cell}
                 t={props.t}
                 item={item}
                 tight={sameSender(previous, item)}
@@ -509,6 +539,7 @@ export function Transcript(props: {
             onAck={props.onAck}
           />
         ))}
+        {announcement}
       </div>
       {stick.showNew ? (
         <button
