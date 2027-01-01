@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import type { MessageKey } from "../i18n";
 import { copyText } from "./clipboard";
 import { CheckIcon, ClipboardIcon } from "./icons";
@@ -11,7 +11,11 @@ const labels = {
 
 type CopyState = keyof typeof labels;
 
-export function useActiveCell(scope: string, items: readonly { id: string }[]) {
+export function useActiveCell(
+  scope: string,
+  items: readonly { id: string }[],
+  container?: RefObject<HTMLElement | null>,
+) {
   const [active, setActive] = useState<{
     cell: { scope: string; id: string };
     state: CopyState;
@@ -28,6 +32,16 @@ export function useActiveCell(scope: string, items: readonly { id: string }[]) {
     }, 1600);
     return () => clearTimeout(timer);
   }, [active]);
+
+  useEffect(() => {
+    if (!active || !container) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const root = container.current;
+      if (root && event.target instanceof Node && !root.contains(event.target)) setActive(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [active, container]);
 
   function focus(id: string) {
     if (cell?.id !== id) setActive({ cell: { scope, id }, state: "idle" });

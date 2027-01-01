@@ -2,11 +2,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RoomLogEvent } from "../bots/rooms";
+import type { ShownPrompt } from "../chat/clarify";
 import type { TimelineItem } from "../chat/reduce";
 import { emptyWork, type LiveWork } from "../chat/status";
 import { translate } from "../i18n";
 import { SpeechContext, type Speech } from "./speech-context";
-import { Transcript } from "./transcript";
+import { RoomTranscript, Transcript } from "./transcript";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -395,5 +397,267 @@ describe("notice cell copying", () => {
     const wrap = find('.notice-wrap.tight[data-message-id="notice-1"]');
     expect(wrap.querySelector("details.transcript-notice")).toBeTruthy();
     expect(wrap.querySelector("details.tight")).toBeNull();
+  });
+});
+
+describe("room transcript copying and lifecycle", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
+  const activeIn = (testId: string) =>
+    Array.from(
+      find(`[data-testid="${testId}"]`).querySelectorAll<HTMLElement>('[data-active="true"]'),
+      (row) => row.dataset.cellId,
+    );
+  const active = () => activeIn("room-log");
+
+  const roomEvent = (
+    kind: string,
+    id: string,
+    text: string,
+    actor?: { display_name: string; profile: string },
+  ): RoomLogEvent => ({
+    seq: 1,
+    event_id: id,
+    kind,
+    ...(actor ? { actor } : {}),
+    payload: { text },
+  });
+
+  const roomRows = [
+    roomEvent("message.user", "row-0", "> Bot: quoted\n\n**own**\nMEDIA:/tmp/notes.pdf"),
+    roomEvent("message.member", "row-1", '**answer**\n::chart{type="bar"}\nMEDIA:/tmp/report.pdf', {
+      display_name: "Helper",
+      profile: "helper",
+    }),
+    roomEvent("message.user", "notice-1", "[System: gateway notice]"),
+  ];
+
+  const prompt: ShownPrompt = {
+    request: { id: 1, method: "approval", params: { command: "ls" } },
+    status: "open",
+    locked: {},
+  };
+
+  beforeEach(() => {
+    host = document.createElement("div");
+    host.className = "chat";
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    window.getSelection()?.removeAllRanges();
+    act(() => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  });
+
+  function renderRoom(
+    events: RoomLogEvent[] = roomRows,
+    scope = "room-1",
+    prompts: ShownPrompt[] = [],
+  ) {
+    act(() => {
+      root.render(
+        <RoomTranscript
+          t={(key) => translate("en", key)}
+          scope={scope}
+          events={events}
+          pending={false}
+          prompts={prompts}
+          serverUrl="http://localhost"
+          cards={{}}
+          onAnswer={vi.fn()}
+          onReply={vi.fn()}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  function renderBot(rows: TimelineItem[], scope = "session-1", prompts: ShownPrompt[] = []) {
+    act(() => {
+      root.render(
+        <Transcript
+          t={(key) => translate("en", key)}
+          scope={scope}
+          items={rows}
+          pending={false}
+          prompts={prompts}
+          slots={[]}
+          work={emptyWork()}
+          serverUrl="http://localhost"
+          profile="bot"
+          profileLabel="Bot"
+          onAnswer={vi.fn()}
+          onReply={vi.fn()}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  it("activates and copies room user, member, and notice cells", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    renderRoom();
+    expect(active()).toEqual([]);
+
+    act(() => find('[data-message-id="row-0"]').click());
+    expect(active()).toEqual(["row-0"]);
+    await act(async () => find('.msg-wrap[data-active="true"] > .cell-copy > button').click());
+    expect(write).toHaveBeenLastCalledWith("**own**");
+
+    act(() => find('[data-message-id="row-1"] .assistant .markdown').click());
+    expect(active()).toEqual(["row-1"]);
+    await act(async () =>
+      find('.assistant-wrap[data-active="true"] .msg-tools > .cell-copy > button').click(),
+    );
+    expect(write).toHaveBeenLastCalledWith("**answer**");
+
+    act(() => find(".notice-wrap").click());
+    expect(active()).toEqual(["notice-1"]);
+    await act(async () => find('.notice-wrap[data-active="true"] > .cell-copy > button').click());
+    expect(write).toHaveBeenLastCalledWith("[System: gateway notice]");
+    expect(write).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps bot chat and room activation independent", () => {
+    act(() => {
+      root.render(
+        <>
+          <Transcript
+            t={(key) => translate("en", key)}
+            scope="session-1"
+            items={[user("row-0", "bot")]}
+            pending={false}
+            prompts={[]}
+            slots={[]}
+            work={emptyWork()}
+            serverUrl="http://localhost"
+            profile="bot"
+            profileLabel="Bot"
+            onAnswer={vi.fn()}
+            onReply={vi.fn()}
+            bindJump={vi.fn()}
+          />
+          <RoomTranscript
+            t={(key) => translate("en", key)}
+            scope="room-1"
+            events={[roomEvent("message.user", "row-0", "room")]}
+            pending={false}
+            prompts={[]}
+            serverUrl="http://localhost"
+            cards={{}}
+            onAnswer={vi.fn()}
+            onReply={vi.fn()}
+            bindJump={vi.fn()}
+          />
+        </>,
+      );
+    });
+    const botRow = find('[data-testid="message-list"] [data-cell-id="row-0"]');
+    const roomRow = find('[data-testid="room-log"] [data-cell-id="row-0"]');
+
+    act(() => botRow.click());
+    expect(activeIn("message-list")).toEqual(["row-0"]);
+    expect(active()).toEqual([]);
+
+    act(() => roomRow.click());
+    expect(activeIn("message-list")).toEqual(["row-0"]);
+    expect(active()).toEqual(["row-0"]);
+
+    act(() => find('[data-testid="message-list"]').click());
+    expect(activeIn("message-list")).toEqual([]);
+    expect(active()).toEqual(["row-0"]);
+  });
+
+  it("dismisses room activation on scope change and a missing id, even when ids repeat", () => {
+    renderRoom(roomRows, "room-1");
+    act(() => find('[data-message-id="row-0"]').click());
+    expect(active()).toEqual(["row-0"]);
+
+    renderRoom(roomRows, "room-2");
+    expect(active()).toEqual([]);
+    renderRoom(roomRows, "room-1");
+    expect(active()).toEqual([]);
+
+    act(() => find('[data-message-id="row-0"]').click());
+    renderRoom(roomRows.slice(1), "room-1");
+    expect(active()).toEqual([]);
+    renderRoom(roomRows, "room-1");
+    expect(active()).toEqual([]);
+  });
+
+  it("dismisses on pointerdown outside the transcript and keeps it inside", () => {
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const pointerAdds = () => add.mock.calls.filter(([type]) => type === "pointerdown").length;
+    renderRoom();
+    expect(pointerAdds()).toBe(0);
+
+    act(() => find('[data-message-id="row-0"]').click());
+    expect(active()).toEqual(["row-0"]);
+    expect(pointerAdds()).toBe(1);
+
+    act(() =>
+      find('[data-message-id="row-0"]').dispatchEvent(new Event("pointerdown", { bubbles: true })),
+    );
+    expect(active()).toEqual(["row-0"]);
+
+    act(() => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(active()).toEqual([]);
+    expect(remove.mock.calls.some(([type]) => type === "pointerdown")).toBe(true);
+  });
+
+  it("dismisses bot chat activation on pointerdown outside its transcript", () => {
+    renderBot([user("row-0", "bot")]);
+    act(() => find(".user").click());
+    expect(activeIn("message-list")).toEqual(["row-0"]);
+    act(() => find(".transcript").dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(activeIn("message-list")).toEqual(["row-0"]);
+    act(() => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(activeIn("message-list")).toEqual([]);
+  });
+
+  it("omits copy buttons for attachment-only, directive-only, and blank room cells", () => {
+    renderRoom([
+      roomEvent("message.user", "file", "MEDIA:/tmp/notes.txt"),
+      roomEvent("message.member", "chip", '::chart{type="bar"}', {
+        display_name: "Helper",
+        profile: "helper",
+      }),
+      roomEvent("message.user", "blank", ""),
+    ]);
+    expect(host.querySelectorAll(".msg-wrap, .assistant-wrap")).toHaveLength(3);
+    expect(find(".file-card")).toBeTruthy();
+    expect(find(".cell-copy")).toBeNull();
+  });
+
+  it("does not activate status lines, error lines, the tail, or prompt cards", () => {
+    renderBot(
+      [
+        { kind: "status", id: "status-1", text: "working" },
+        { kind: "error", id: "error-1", text: "boom" },
+        { kind: "message", role: "assistant", id: "reply", text: "hi" },
+      ],
+      "session-1",
+      [prompt],
+    );
+    for (const selector of [".line.error", ".line:not(.error)", ".transcript-tail", ".prompt"]) {
+      act(() => find(selector).click());
+      expect(activeIn("message-list")).toEqual([]);
+      expect(find(selector).closest("[data-cell-id]")).toBeNull();
+    }
+    expect(host.querySelectorAll("[data-cell-id]")).toHaveLength(1);
+  });
+
+  it("does not activate the room tail or prompt cards", () => {
+    renderRoom(roomRows, "room-1", [prompt]);
+    for (const selector of [".transcript-tail", ".prompt"]) {
+      act(() => find(selector).click());
+      expect(active()).toEqual([]);
+      expect(find(selector).closest("[data-cell-id]")).toBeNull();
+    }
   });
 });

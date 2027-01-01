@@ -39,6 +39,7 @@ function HistorySkeleton() {
 
 export function RoomTranscript(props: {
   t: (key: MessageKey) => string;
+  scope: string;
   events: ReturnType<typeof useChat>["roomEvents"];
   pending: boolean;
   prompts: ShownPrompt[];
@@ -69,6 +70,8 @@ export function RoomTranscript(props: {
   const slots = replayed.slots;
   const contentKey = `${items.length}:${items.at(-1)?.text.length ?? 0}:${props.pending}`;
   const stick = useStick(contentKey);
+  const messages = items.filter((item) => item.kind === "message");
+  const cell = useActiveCell(props.scope, messages, stick.ref);
   useEffect(() => {
     props.bindJump(() => stick.jump("auto"));
   });
@@ -101,6 +104,7 @@ export function RoomTranscript(props: {
       <div
         className="transcript"
         data-testid="room-log"
+        onClick={cell.onClick}
         ref={stick.ref}
         onScroll={stick.onScroll}
         onWheel={stick.onUserScroll}
@@ -111,6 +115,7 @@ export function RoomTranscript(props: {
         {items.map((item, index) => (
           <MessageBubble
             key={item.id}
+            cell={cell}
             t={props.t}
             item={item}
             tight={sameSender(items[index - 1], item)}
@@ -421,7 +426,7 @@ export function Transcript(props: {
     props.bindJump(() => stick.jump("auto"));
   });
   const messages = props.items.filter((item) => item.kind === "message");
-  const cell = useActiveCell(props.scope, messages);
+  const cell = useActiveCell(props.scope, messages, stick.ref);
   const announcement = (
     <span className="sr-only" role="status" aria-live="polite">
       {cell.announcement && props.t(cell.announcement)}

@@ -727,6 +727,7 @@ export function App() {
                   {chat.surface === "room" ? (
                     <RoomTranscript
                       t={t}
+                      scope={documentScopeKey}
                       events={chat.roomEvents}
                       pending={chat.historyPending}
                       serverUrl={chat.serverUrl}
