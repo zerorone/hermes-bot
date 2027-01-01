@@ -380,20 +380,18 @@ describe("ci workflow for automatic updates", () => {
     return yaml.slice(start, end);
   }
 
-  it("keeps the private key in the publishing jobs and the public key in the builds", () => {
+  it("keeps the private key in the release job and the public key in the builds", () => {
     for (const [name, next] of [
       ["check", "linux"],
       ["linux", "android"],
       ["android", "windows"],
-      ["windows", "macos"],
-      ["macos", "release"],
+      ["windows", "release"],
     ]) {
       expect(job(name, next)).not.toMatch(/TAURI_SIGNING_PRIVATE_KEY/);
     }
     for (const [name, next] of [
       ["linux", "android"],
-      ["windows", "macos"],
-      ["macos", "release"],
+      ["windows", "release"],
     ]) {
       const text = job(name, next);
       expect(text).toMatch(/UPDATER_PUBKEY: \$\{\{ vars\.TAURI_UPDATER_PUBKEY \}\}/);
@@ -403,17 +401,10 @@ describe("ci workflow for automatic updates", () => {
   });
 
   it("signs only after the settings check passes", () => {
-    for (const [name, next] of [
-      ["release", "attach-macos"],
-      ["attach-macos", null],
-    ]) {
-      const steps = job(name, next).split(/\n(?=\s{6}- )/);
-      expect(steps.some((text) => /updater-signing\.mjs check/.test(text))).toBe(true);
-      const signing = steps.filter((text) => /sign-updater-release\.sh/.test(text));
-      expect(signing).toHaveLength(1);
-      expect(signing[0]).toMatch(/^\s{8}if: steps\.updater\.outputs\.sign == 'true'$/m);
-    }
-    expect(job("attach-macos", null)).toMatch(/--merge "\$published\/latest\.json"/);
-    expect(job("macos", "release")).toMatch(/\*\.app\.tar\.gz/);
+    const steps = job("release", null).split(/\n(?=\s{6}- )/);
+    expect(steps.some((text) => /updater-signing\.mjs check/.test(text))).toBe(true);
+    const signing = steps.filter((text) => /sign-updater-release\.sh/.test(text));
+    expect(signing).toHaveLength(1);
+    expect(signing[0]).toMatch(/^\s{8}if: steps\.updater\.outputs\.sign == 'true'$/m);
   });
 });

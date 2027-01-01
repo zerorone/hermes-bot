@@ -9,8 +9,8 @@
  * signature. Every signature is checked against TAURI_UPDATER_PUBKEY before
  * the manifest is written.
  *
- * The release job writes it for Linux and Windows. attach-macos runs again
- * with --merge on the published copy to add macOS once its build finishes.
+ * The release job writes it for Linux and Windows. Use --merge to add
+ * platforms to an existing manifest.
  */
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

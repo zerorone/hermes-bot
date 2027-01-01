@@ -2,8 +2,7 @@
 # Sign the release files the updater installs and write latest.json next to them.
 #
 # The release job runs this on the renamed files in release-assets/ for Linux
-# and Windows. attach-macos runs it again for the macOS .app archive with
-# --merge, so the published latest.json gains the macOS entry.
+# and Windows. Use --merge to add a macOS update to an existing latest.json.
 #
 # Required environment (docs/RELEASING.md, "Automatic updates"):
 #   TAURI_SIGNING_PRIVATE_KEY           the private key text

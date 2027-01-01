@@ -184,7 +184,7 @@ Current installers are on the [latest release](https://github.com/ID42Studio/her
 | Android, arm64              | `hermes-bot-<version>-android-arm64.apk`     |
 | macOS, Apple silicon        | `hermes-bot-<version>-macos-arm64.dmg`       |
 
-The macOS disk image is attached when that build finishes. A missing macOS runner leaves the other files in place. Published builds are amd64 on Linux, x64 on Windows, arm64 on Android, and Apple silicon on macOS.
+We build the macOS app on a Mac Mini outside GitHub Actions. A release includes the disk image only if it is uploaded separately. Published builds are amd64 on Linux, x64 on Windows, arm64 on Android, and Apple silicon on macOS.
 
 ## Install
 

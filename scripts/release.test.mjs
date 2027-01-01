@@ -239,33 +239,14 @@ describe("ci workflow for a public repository", () => {
       ["check", "linux"],
       ["linux", "android"],
       ["android", "windows"],
-      ["windows", "macos"],
+      ["windows", "release"],
     ]) {
       expect(job(name, next)).not.toMatch(/\$\{\{\s*secrets\./);
     }
-    // macOS reads only the Apple secrets, and only in steps that run on a release.
-    const macos = job("macos", "release");
-    const steps = macos.split(/\n(?=\s{6}- )/);
-    const buildStep = steps.find((text) => text.includes("Build the macOS bundle"));
-    // The build step also runs on a main push, so each secret there is gated in its expression.
-    for (const step of steps.filter((text) => text !== buildStep && /secrets\./.test(text))) {
-      expect(step).toMatch(
-        /^\s{8}if: (env\.HERMES_RELEASE == 'true'|steps\.apple\.outputs\.sign == 'true')$/m,
-      );
-    }
-    for (const line of buildStep.split("\n").filter((text) => /secrets\./.test(text))) {
-      expect(line).toMatch(
-        /\$\{\{ steps\.apple\.outputs\.sign == 'true' && secrets\.APPLE_\w+ \|\| '' \}\}/,
-      );
-    }
-    for (const match of macos.matchAll(/secrets\.(\w+)/g)) {
-      expect(match[1]).toMatch(/^APPLE_/);
-    }
-    const release = job("release", "attach-macos");
+    const release = job("release", null);
     expect(release).toMatch(/secrets\.ANDROID_KEYSTORE_BASE64/);
     expect(release).toMatch(/startsWith\(github\.ref, 'refs\/tags\/v'\)/);
     expect(release).not.toMatch(/pull_request/);
-    expect(job("attach-macos", null)).not.toMatch(/ANDROID_KEYSTORE/);
   });
 
   it("triggers on main and dev pushes, version tags, pull requests and manual runs", () => {
@@ -274,7 +255,7 @@ describe("ci workflow for a public repository", () => {
     );
   });
 
-  it("only checks pull requests and builds only Android and macOS on dev pushes", () => {
+  it("only checks pull requests and builds only Android on dev pushes", () => {
     expect(job("check", "linux")).not.toMatch(/^\s{4}if:/m);
     const nonPr = "github.event_name != 'pull_request'";
     const fullBuild = `${nonPr} && !(github.event_name == 'push' && github.ref == 'refs/heads/dev')`;
@@ -283,10 +264,8 @@ describe("ci workflow for a public repository", () => {
     for (const [name, next, condition] of [
       ["linux", "android", fullBuild],
       ["android", "windows", nonPr],
-      ["windows", "macos", fullBuild],
-      ["macos", "release", nonPr],
-      ["release", "attach-macos", publish],
-      ["attach-macos", null, publish],
+      ["windows", "release", fullBuild],
+      ["release", null, publish],
     ]) {
       expect(job(name, next)).toContain(`\n    if: ${condition}\n`);
     }
@@ -295,13 +274,10 @@ describe("ci workflow for a public repository", () => {
     expect(yaml).toMatch(/cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   });
 
-  it("keeps the release waiting on every installer but macOS", () => {
-    const release = job("release", "attach-macos");
+  it("waits for checks and all three platform builds before publishing", () => {
+    const release = job("release", null);
     expect(release).toMatch(/needs: \[check, linux, windows, android\]/);
-    expect(release).not.toMatch(/needs:.*macos/);
     expect(release).toMatch(/--require "\$require"/);
-    expect(job("attach-macos", null)).toMatch(/needs: \[check, macos, release\]/);
-    expect(job("attach-macos", null)).toMatch(/--require dmg/);
     expect(job("check", "linux")).toMatch(/release-version\.mjs --tag/);
   });
 });
