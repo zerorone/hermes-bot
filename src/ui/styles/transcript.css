@@ -180,6 +180,15 @@
     transition: none;
   }
 }
+@media (hover: none) and (pointer: coarse) {
+  .transcript {
+    --cell-slot: 42px;
+  }
+  .cell-copy button {
+    width: 36px;
+    height: 32px;
+  }
+}
 /* 6px column gap + 2px leaves about 8px between the same author.
    A different author keeps the larger margin above. */
 .transcript > .assistant-wrap.tight,

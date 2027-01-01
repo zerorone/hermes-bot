@@ -259,6 +259,8 @@ function MessageBubble(props: {
     streaming: props.item.streaming,
   });
   const gesture = useRef<{ x: number; y: number; at: number } | null>(null);
+  // A swipe or long-press can be followed by a synthetic click; drop that one click.
+  const repliedAt = useRef<number | null>(null);
   const speech = useSpeech();
   const speaking = speech.speakingId === props.item.id;
   const speakOk = speech.available && replyOk;
@@ -328,6 +330,12 @@ function MessageBubble(props: {
       data-message-id={item.id}
       data-cell-id={cell && item.id}
       data-active={active || undefined}
+      onClickCapture={(event) => {
+        const at = repliedAt.current;
+        if (at == null) return;
+        repliedAt.current = null;
+        if (Date.now() - at <= 400) event.stopPropagation();
+      }}
     >
       {who && !props.tight ? (
         <div className="bubble-who">
@@ -363,8 +371,10 @@ function MessageBubble(props: {
                 { x: event.clientX, y: event.clientY },
                 Date.now() - origin.at,
               ) === "reply"
-            )
+            ) {
+              repliedAt.current = Date.now();
               replyTo();
+            }
           }}
           onPointerCancel={() => {
             gesture.current = null;

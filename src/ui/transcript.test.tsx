@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoomLogEvent } from "../bots/rooms";
 import type { ShownPrompt } from "../chat/clarify";
+import type { QuoteDraft } from "../chat/quote";
 import type { TimelineItem } from "../chat/reduce";
 import { emptyWork, type LiveWork } from "../chat/status";
 import { translate } from "../i18n";
@@ -863,5 +864,183 @@ describe("keyboard and screen reader access", () => {
     expect(button.parentElement?.dataset.state).toBe("idle");
     expect(find('.sr-only[role="status"]').textContent).toBe("");
     expect(active()).toEqual(["row-0"]);
+  });
+});
+
+describe("touch gestures and the reply guard", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const onReply = vi.fn<(quote: QuoteDraft) => void>();
+  const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
+  const active = () =>
+    Array.from(
+      host.querySelectorAll<HTMLElement>('[data-active="true"]'),
+      (row) => row.dataset.cellId,
+    );
+  const answers: TimelineItem[] = [
+    { kind: "message", role: "assistant", id: "bot-1", text: "first answer" },
+    { kind: "message", role: "assistant", id: "bot-2", text: "second answer" },
+  ];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    host = document.createElement("div");
+    host.className = "chat";
+    document.body.append(host);
+    root = createRoot(host);
+    onReply.mockClear();
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function renderBot(items = answers) {
+    act(() => {
+      root.render(
+        <Transcript
+          t={(key) => translate("en", key)}
+          scope="session-1"
+          items={items}
+          pending={false}
+          prompts={[]}
+          slots={[]}
+          work={emptyWork()}
+          serverUrl="http://localhost"
+          profile="bot"
+          profileLabel="Bot"
+          onAnswer={vi.fn()}
+          onReply={onReply}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  // A short left swipe satisfies replyGesture without waiting on a timer.
+  function swipeReply(id: string) {
+    const bubble = find(`[data-message-id="${id}"] .assistant`);
+    act(() => {
+      bubble.dispatchEvent(
+        new window.PointerEvent("pointerdown", {
+          bubbles: true,
+          clientX: 120,
+          clientY: 80,
+          button: 0,
+        }),
+      );
+      bubble.dispatchEvent(
+        new window.PointerEvent("pointerup", {
+          bubbles: true,
+          clientX: 60,
+          clientY: 80,
+          button: 0,
+        }),
+      );
+    });
+  }
+
+  function clickBubble(id: string) {
+    act(() => find(`[data-message-id="${id}"] .assistant .markdown`).click());
+  }
+
+  it("replies on a swipe and ignores the click that follows within 400ms", () => {
+    renderBot();
+    swipeReply("bot-1");
+    expect(onReply).toHaveBeenCalledTimes(1);
+    clickBubble("bot-1");
+    expect(active()).toEqual([]);
+
+    act(() => find('[data-message-id="bot-1"] .assistant .markdown').click());
+    expect(active()).toEqual(["bot-1"]);
+    swipeReply("bot-1");
+    expect(onReply).toHaveBeenCalledTimes(2);
+    clickBubble("bot-1");
+    expect(active()).toEqual(["bot-1"]);
+  });
+
+  it("lets a normal click through once the 400ms guard has passed", () => {
+    renderBot();
+    swipeReply("bot-1");
+    act(() => {
+      vi.advanceTimersByTime(401);
+    });
+    clickBubble("bot-1");
+    expect(active()).toEqual(["bot-1"]);
+    expect(onReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets the guard for each gesture in a row", () => {
+    renderBot();
+    swipeReply("bot-1");
+    clickBubble("bot-1");
+    expect(active()).toEqual([]);
+    swipeReply("bot-1");
+    expect(onReply).toHaveBeenCalledTimes(2);
+    clickBubble("bot-1");
+    expect(active()).toEqual([]);
+    act(() => {
+      vi.advanceTimersByTime(401);
+    });
+    clickBubble("bot-1");
+    expect(active()).toEqual(["bot-1"]);
+  });
+
+  it("does not swallow the next normal click when the gesture sent no click", () => {
+    renderBot();
+    swipeReply("bot-1");
+    act(() => {
+      vi.advanceTimersByTime(401);
+    });
+    clickBubble("bot-1");
+    expect(active()).toEqual(["bot-1"]);
+    clickBubble("bot-1");
+    expect(active()).toEqual([]);
+  });
+
+  it("activates without replying on a plain click", () => {
+    renderBot();
+    clickBubble("bot-1");
+    expect(active()).toEqual(["bot-1"]);
+    expect(onReply).not.toHaveBeenCalled();
+  });
+
+  it("leaves user and notice cells unaffected by the guard", () => {
+    renderBot([user("row-0", "mine"), ...answers]);
+    act(() => find('[data-message-id="row-0"]').click());
+    expect(active()).toEqual(["row-0"]);
+    expect(onReply).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => {
+      root.render(
+        <RoomTranscript
+          t={(key) => translate("en", key)}
+          scope="room-1"
+          events={[
+            {
+              seq: 1,
+              event_id: "notice-1",
+              kind: "message.user",
+              payload: { text: "[System: gateway notice]" },
+            },
+          ]}
+          pending={false}
+          prompts={[]}
+          serverUrl="http://localhost"
+          cards={{}}
+          onAnswer={vi.fn()}
+          onReply={onReply}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+    act(() => find(".notice-wrap").click());
+    expect(active()).toEqual(["notice-1"]);
+    expect(onReply).not.toHaveBeenCalled();
   });
 });
