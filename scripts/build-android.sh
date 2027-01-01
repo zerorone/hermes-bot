@@ -11,9 +11,9 @@ cd "$(dirname "$0")/.."
 
 if [[ -z "${ANDROID_HOME:-}" || ! -d "$ANDROID_HOME" ]]; then
   echo "ANDROID_HOME is missing. Install the command-line tools, then:" >&2
-  echo "  sdkmanager --install \"platform-tools\" \"platforms;android-37.0\" \"build-tools;35.0.0\" \"ndk;27.2.12479018\"" >&2
+  echo "  sdkmanager --install \"platform-tools\" \"platforms;android-37.0\" \"build-tools;37.0.0\" \"ndk;30.0.16248370\"" >&2
   echo "  export ANDROID_HOME=\$HOME/android-sdk" >&2
-  echo "  export NDK_HOME=\$ANDROID_HOME/ndk/27.2.12479018" >&2
+  echo "  export NDK_HOME=\$ANDROID_HOME/ndk/30.0.16248370" >&2
   exit 1
 fi
 
@@ -22,7 +22,7 @@ if [[ -z "${NDK_HOME:-}" || ! -d "$NDK_HOME" ]]; then
   exit 1
 fi
 
-BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$ANDROID_HOME/build-tools/35.0.0}"
+BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$ANDROID_HOME/build-tools/37.0.0}"
 ZIPALIGN="$BUILD_TOOLS/zipalign"
 APKSIGNER="$BUILD_TOOLS/apksigner"
 AAPT="$BUILD_TOOLS/aapt"

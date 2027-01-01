@@ -375,9 +375,17 @@ fn remove_file(dir: &Path, slot: Slot<'_>) -> Result<(), String> {
     }
 }
 
-#[cfg(not(any(target_os = "android", test)))]
+#[cfg(not(any(target_os = "android", target_os = "ios", test)))]
 fn keyring_entry(slot: Slot<'_>) -> Result<keyring::Entry, String> {
     keyring::Entry::new("dev.hermes.bot", &keyring_account(slot)).map_err(|error| error.to_string())
+}
+
+#[cfg(all(target_os = "ios", not(test)))]
+fn keyring_entry(slot: Slot<'_>) -> Result<keyring_core::Entry, String> {
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        apple_native_keyring_store::protected::Store::new().map_err(|error| error.to_string())?;
+    keyring_core::Entry::new_in_store(&store, "dev.hermes.bot", &keyring_account(slot))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, not(target_os = "android")))]

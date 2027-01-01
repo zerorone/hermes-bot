@@ -543,45 +543,44 @@ fn move_task_to_back() -> Result<(), String> {
 
 #[cfg(target_os = "android")]
 fn android_move_task_to_back() -> Result<(), String> {
-    use jni::objects::JValue;
+    use jni::{jni_sig, jni_str, JValue};
 
     with_android_activity(|env, activity| {
-        env.call_method(activity, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)])
-            .map_err(|error| error.to_string())?;
+        env.call_method(
+            activity,
+            jni_str!("moveTaskToBack"),
+            jni_sig!("(Z)Z"),
+            &[JValue::Bool(true)],
+        )?;
         Ok(())
     })
+    .map_err(|error| error.to_string())
 }
 
 /// Attach to the JVM, run `body` with the current activity, then detach.
-///
-/// jni 0.21 turns a thrown Java exception into `Error::JavaException` and leaves
-/// it pending. Detaching a natively attached thread in that state delivers the
-/// exception as `FATAL EXCEPTION` and the process dies. Clear it first so the
-/// caller can log the error and keep running.
 #[cfg(target_os = "android")]
 pub(crate) fn with_android_activity<T>(
-    body: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject) -> Result<T, String>,
-) -> Result<T, String> {
+    body: impl FnOnce(&mut jni::Env, &jni::objects::JObject) -> jni::errors::Result<T>,
+) -> jni::errors::Result<T> {
     use jni::objects::JObject;
 
     let context = ndk_context::android_context();
-    let vm =
-        unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.map_err(|error| error.to_string())?;
-    let mut guard = vm
-        .attach_current_thread()
-        .map_err(|error| error.to_string())?;
-    // ndk_context holds the activity for the process. JObject does not release it.
-    let activity = unsafe { JObject::from_raw(context.context().cast()) };
-    let result = body(&mut guard, &activity);
-    clear_pending_exception(&guard);
-    result
+    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
+    vm.attach_current_thread_for_scope(|env| {
+        // ndk_context owns the global activity reference for the process.
+        let raw = context.context().cast();
+        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+        let result = body(env, &activity);
+        clear_pending_exception(env);
+        result
+    })
 }
 
 #[cfg(target_os = "android")]
-fn clear_pending_exception(env: &jni::JNIEnv) {
-    if env.exception_check().unwrap_or(true) {
-        let _ = env.exception_describe();
-        let _ = env.exception_clear();
+fn clear_pending_exception(env: &jni::Env) {
+    if env.exception_check() {
+        env.exception_describe();
+        env.exception_clear();
     }
 }
 
@@ -715,6 +714,22 @@ fn on_desktop_run_event(app: &tauri::AppHandle, event: &tauri::RunEvent) {
 #[allow(deprecated)]
 fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn http_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    // Keep HTTP and WebSocket trust roots identical without an Android JVM verifier.
+    install_crypto();
+    let provider = rustls::crypto::CryptoProvider::get_default().expect("TLS provider installed");
+    let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("network|{error}"))?
+        .with_root_certificates(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+        .with_no_client_auth();
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .redirect(reqwest::redirect::Policy::none()))
 }
 
 #[cfg(test)]

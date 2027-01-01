@@ -46,14 +46,14 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - name: Check app versions agree
         run: node scripts/release-version.mjs
@@ -88,13 +88,13 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - name: Install desktop build libraries
         run: |
@@ -169,35 +169,35 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - name: Install Android SDK and NDK
         run: |
           set -euo pipefail
           sdk="$RUNNER_TEMP/android-sdk"
           mkdir -p "$sdk/cmdline-tools"
-          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip
           unzip -q /tmp/cmdtools.zip -d "$sdk/cmdline-tools"
           mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
           export ANDROID_HOME="$sdk"
           (yes || true) | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           # API 37 is published as "platforms;android-37.0" (the minor version is in the name).
-          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;35.0.0" "ndk;27.2.12479018"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;30.0.16248370"
           # The runner image also sets ANDROID_SDK_ROOT to its own SDK, and Gradle refuses two paths.
           {
             echo "ANDROID_HOME=$sdk"
             echo "ANDROID_SDK_ROOT=$sdk"
-            echo "NDK_HOME=$sdk/ndk/27.2.12479018"
+            echo "NDK_HOME=$sdk/ndk/30.0.16248370"
           } >>"$GITHUB_ENV"
       - run: npm ci
       - name: Build the arm64 APK and verify alignment and signature
@@ -220,13 +220,13 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - run: npm ci
       - name: Build Windows installers
@@ -317,13 +317,13 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - run: npm ci
       # A release signs with a Developer ID certificate and notarizes when all the
@@ -468,7 +468,7 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -485,18 +485,18 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
       - name: Install Android build-tools
         run: |
           set -euo pipefail
           sdk="$RUNNER_TEMP/android-sdk"
           mkdir -p "$sdk/cmdline-tools"
-          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip
           unzip -q /tmp/cmdtools.zip -d "$sdk/cmdline-tools"
           mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
           export ANDROID_HOME="$sdk"
           (yes || true) | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;35.0.0"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;37.0.0"
           {
             echo "ANDROID_HOME=$sdk"
             echo "ANDROID_SDK_ROOT=$sdk"
@@ -580,7 +580,7 @@ jobs:
           ref: ${{ env.HERMES_CHECKOUT_REF }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

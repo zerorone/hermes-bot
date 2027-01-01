@@ -1,20 +1,39 @@
+import babelParser from "@babel/eslint-parser";
 import js from "@eslint/js";
 import globals from "globals";
 import reactHooks from "eslint-plugin-react-hooks";
-import tseslint from "typescript-eslint";
 
-export default tseslint.config(
+function typescript({ isTSX }) {
+  return {
+    files: [isTSX ? "**/*.tsx" : "**/*.ts"],
+    languageOptions: {
+      parser: babelParser,
+      parserOptions: {
+        requireConfigFile: false,
+        babelOptions: {
+          plugins: [
+            "@babel/plugin-syntax-typescript",
+            ...(isTSX ? ["@babel/plugin-syntax-jsx"] : []),
+          ],
+        },
+      },
+    },
+    rules: { "no-undef": "off", "no-redeclare": "off", "no-unused-vars": "off" },
+  };
+}
+
+export default [
   {
     ignores: ["dist/**", "node_modules/**", "src-tauri/**", "artifacts/**", "docs/**"],
   },
   js.configs.recommended,
-  ...tseslint.configs.recommended,
+  typescript({ isTSX: false }),
+  typescript({ isTSX: true }),
   {
     plugins: { "react-hooks": reactHooks },
     rules: {
       "react-hooks/rules-of-hooks": "error",
       "react-hooks/exhaustive-deps": "off",
-      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
     },
   },
   // Size ceilings. A module that hits one splits work out instead of raising it.
@@ -31,6 +50,6 @@ export default tseslint.config(
   {
     files: ["mock/**", "scripts/**"],
     languageOptions: { globals: globals.node },
-    rules: { "@typescript-eslint/no-unused-vars": "off" },
+    rules: { "no-unused-vars": "off" },
   },
-);
+];

@@ -53,9 +53,8 @@ impl Session {
         reauth: LoginLock,
     ) -> Result<Self, String> {
         // 每次登录独占 cookie jar，旧请求的 Set-Cookie 不能覆盖新身份。
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()?
             .cookie_store(!login.is_oauth())
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("network|{error}"))?;
         Ok(Self {
@@ -265,7 +264,6 @@ impl Gateway {
     }
 
     async fn dial(&self, generation: u64) -> Result<(Session, Socket, Vec<String>), String> {
-        install_crypto();
         let mut session = self.dial_session(generation).await?;
         if !session.login.is_oauth()
             || native_oauth::needs_refresh(session.login.expires_at, native_oauth::unix_now())
@@ -519,7 +517,6 @@ impl Gateway {
         if !SIDE_METHODS.contains(&method) {
             return Err("invalid_method|This call is not allowed on another gateway".into());
         }
-        install_crypto();
         let session = self.signed_in().await?;
         let client = &session.client;
         let mut login = session.login.clone();
@@ -854,11 +851,6 @@ impl Gateway {
             .send(frame)
             .map_err(|_| "network|not connected".to_string())
     }
-}
-
-#[allow(deprecated)]
-fn install_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn websocket_url(base: &str) -> Result<String, String> {

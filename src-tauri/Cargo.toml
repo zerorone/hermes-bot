@@ -6,7 +6,7 @@ authors = ["ID42 Studio"]
 license = "MIT"
 repository = "https://github.com/ID42Studio/hermes-bot"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.97"
 
 [lib]
 name = "hermes_chat_lib"
@@ -22,22 +22,25 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
-sha2 = "0.10"
-getrandom = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+sha2 = "0.11"
+getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "cookies", "rustls"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 base64 = "0.23"
 http = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 tauri-plugin-notification = "2"
 
-# keyring 3 has no store unless one is turned on for each OS. Without
-# windows-native or apple-native it falls back to its in-memory mock there:
-# the save "works" and the next read finds nothing.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "windows-native", "apple-native"] }
-rfd = "0.15"
+keyring = "4"
+rfd = "0.18"
+
+# Keyring 4 only selects the Apple keychain automatically on macOS.
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["protected"] }
+keyring-core = "1"
 
 # Tray and single-instance are desktop-only. Android and iOS keep both off so
 # the mobile binary does not link tray-icon. `cfg(desktop)` matches this set.
@@ -50,9 +53,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 
 # The private-file fallback for sign-ins sets its own access list on Windows.
-# Same windows-sys release keyring already pulls in.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 # Voice input: WebKitGTK keeps media capture off until the app turns it on (src/voice.rs).
 # The same crate and features wry already links.
@@ -60,7 +62,7 @@ windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Securit
 webkit2gtk = { version = "3", features = ["v2_38"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22"
 ndk-context = "0.1"
 
 [profile.release]

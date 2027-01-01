@@ -4226,15 +4226,15 @@ async function runTurn(ws, state, answers, row, text, clarifyBatch) {
     const params =
       kind === "vault.unlock_prompt"
         ? {
-              session_id: row.id,
-              backend: "notes",
-              display_name: "Notes",
-            }
-          : {
-              session_id: row.id,
-              site: "notes",
-              hint: "Code from the sign-in message.",
-            };
+            session_id: row.id,
+            backend: "notes",
+            display_name: "Notes",
+          }
+        : {
+            session_id: row.id,
+            site: "notes",
+            hint: "Code from the sign-in message.",
+          };
     const result = await ask(ws, state, answers, kind, params);
     row.openRequest = null;
     if (!result || result.closed) {

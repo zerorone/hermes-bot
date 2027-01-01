@@ -367,8 +367,7 @@ fn redact_transport(error: reqwest::Error, login: &Login) -> String {
 }
 
 fn token_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    crate::http_client_builder()?
         .timeout(TOKEN_TIMEOUT)
         .build()
         .map_err(|error| format!("network|{error}"))
@@ -481,7 +480,7 @@ async fn write_response(
 
 fn random_token(bytes: usize) -> Result<String, String> {
     let mut raw = vec![0u8; bytes];
-    getrandom::getrandom(&mut raw).map_err(|error| format!("browser|{error}"))?;
+    getrandom::fill(&mut raw).map_err(|error| format!("browser|{error}"))?;
     Ok(b64url(&raw))
 }
 

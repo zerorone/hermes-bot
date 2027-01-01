@@ -9,7 +9,7 @@
 #   ANDROID_KEYSTORE_PASSWORD   store password
 #   ANDROID_KEY_ALIAS           key alias
 #   ANDROID_KEY_PASSWORD        key password
-#   ANDROID_HOME                Android SDK that contains build-tools/35.0.0
+#   ANDROID_HOME                Android SDK that contains build-tools/37.0.0
 set -euo pipefail
 
 if [[ $# -ne 1 || -z "${1:-}" ]]; then
@@ -48,7 +48,7 @@ if [[ -z "${ANDROID_HOME:-}" || ! -d "$ANDROID_HOME" ]]; then
   exit 1
 fi
 
-build_tools="${ANDROID_BUILD_TOOLS:-$ANDROID_HOME/build-tools/35.0.0}"
+build_tools="${ANDROID_BUILD_TOOLS:-$ANDROID_HOME/build-tools/37.0.0}"
 apksigner="$build_tools/apksigner"
 if [[ ! -x "$apksigner" ]]; then
   echo "apksigner was not found in $build_tools" >&2

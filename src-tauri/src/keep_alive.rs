@@ -7,8 +7,7 @@
 //! This module must not `FindClass` the service. `gateway_connect` runs on a
 //! Tokio worker, and a thread attached from Rust gets the system class loader
 //! (`DexPathList` is only `"."`). Looking an app class up from there throws
-//! `ClassNotFoundException`. jni 0.21 leaves that exception pending, and
-//! detaching the thread turns it into `FATAL EXCEPTION: Thread-*`.
+//! `ClassNotFoundException`.
 
 /// Ask the platform not to freeze the process while the socket is open.
 /// Android kills a background app within seconds of the screen going off, and
@@ -48,10 +47,15 @@ pub(crate) fn activity_method(action: &str) -> Result<&'static str, String> {
 #[cfg(target_os = "android")]
 fn invoke(method: &str) -> Result<(), String> {
     super::with_android_activity(|env, activity| {
-        env.call_method(activity, method, "()V", &[])
-            .map_err(|error| format!("keep-alive|{error}"))?;
+        env.call_method(
+            activity,
+            jni::strings::JNIString::from(method),
+            jni::jni_sig!("()V"),
+            &[],
+        )?;
         Ok(())
     })
+    .map_err(|error| format!("keep-alive|{error}"))
 }
 
 #[cfg(test)]
