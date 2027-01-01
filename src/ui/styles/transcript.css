@@ -226,18 +226,29 @@
   position: sticky;
   top: 8px;
 }
-.transcript-notice {
+.notice-wrap {
   align-self: flex-start;
-  max-width: min(100%, 680px);
+  max-width: 100%;
   min-width: 0;
   margin-top: 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.notice-wrap > .cell-copy {
+  flex: none;
+}
+.transcript-notice {
+  flex: 0 1 auto;
+  max-width: min(100%, 680px);
+  min-width: 0;
   color: var(--text-muted);
   font-size: var(--fs-sm);
 }
-.transcript > .transcript-notice.tight {
+.transcript > .notice-wrap.tight {
   margin-top: 2px;
 }
-.transcript > .transcript-notice:first-child {
+.transcript > .notice-wrap:first-child {
   margin-top: 0;
 }
 .transcript-notice summary {

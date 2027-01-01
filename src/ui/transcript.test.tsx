@@ -260,3 +260,140 @@ describe("message copying", () => {
     expect(active()).toEqual(["live-1"]);
   });
 });
+
+describe("notice cell copying", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
+  const active = () =>
+    Array.from(
+      host.querySelectorAll<HTMLElement>('[data-active="true"]'),
+      (row) => row.dataset.cellId,
+    );
+  const notice = (id: string, text: string): TimelineItem => ({
+    kind: "message",
+    role: "user",
+    id,
+    text,
+    notice: true,
+  });
+
+  beforeEach(() => {
+    host = document.createElement("div");
+    host.className = "chat";
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    window.getSelection()?.removeAllRanges();
+    act(() => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+  });
+
+  function render(rows: TimelineItem[]) {
+    act(() => {
+      root.render(
+        <Transcript
+          t={(key) => translate("en", key)}
+          scope="session-1"
+          items={rows}
+          pending={false}
+          prompts={[]}
+          slots={[]}
+          work={emptyWork()}
+          serverUrl="http://localhost"
+          profile="bot"
+          profileLabel="Bot"
+          onAnswer={vi.fn()}
+          onReply={vi.fn()}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  it("activates one notice at a time and toggles details from the summary", () => {
+    render([user("row-0", "first"), notice("notice-1", "Scheduled report ready.")]);
+    const wrap = find('.notice-wrap[data-message-id="notice-1"]');
+    const details = wrap.querySelector<HTMLDetailsElement>("details.transcript-notice")!;
+    expect(details.open).toBe(false);
+    expect(active()).toEqual([]);
+
+    act(() => find("summary").click());
+    expect(details.open).toBe(true);
+    expect(active()).toEqual(["notice-1"]);
+    expect(find('.notice-wrap[data-active="true"] > .cell-copy > button')).toBeTruthy();
+
+    act(() => find("summary").click());
+    expect(details.open).toBe(false);
+    expect(active()).toEqual([]);
+
+    act(() => wrap.click());
+    expect(active()).toEqual(["notice-1"]);
+    act(() => find('[data-cell-id="row-0"]').click());
+    expect(active()).toEqual(["row-0"]);
+  });
+
+  it("copies the notice body without the title, collapsed or expanded", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    const body = "Enquanto a entrega ainda está em andamento.\n\nA confirmação já existe daí.";
+    render([notice("notice-1", `  ${body}  `)]);
+    const wrap = find(".notice-wrap");
+    const details = wrap.querySelector<HTMLDetailsElement>("details.transcript-notice")!;
+    expect(details.open).toBe(false);
+
+    act(() => wrap.click());
+    const button = find('.notice-wrap[data-active="true"] > .cell-copy > button');
+    expect(details.contains(button)).toBe(false);
+    await act(async () => button.click());
+    expect(write).toHaveBeenLastCalledWith(body);
+    expect(write.mock.calls.at(-1)?.[0]).not.toContain("Gateway notice");
+
+    act(() => find("summary").click());
+    expect(details.open).toBe(true);
+    act(() => wrap.click());
+    await act(async () => button.click());
+    expect(details.open).toBe(true);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(body);
+  });
+
+  it("leaves the active notice alone on controls inside it", async () => {
+    render([notice("notice-1", "Scheduled report ready.")]);
+    const wrap = find(".notice-wrap");
+    act(() => wrap.click());
+    expect(active()).toEqual(["notice-1"]);
+    await act(async () => find('.notice-wrap[data-active="true"] > .cell-copy > button').click());
+    expect(active()).toEqual(["notice-1"]);
+    const link = document.createElement("a");
+    link.href = "#part";
+    link.textContent = "link";
+    wrap.querySelector(".notice-body")!.append(link);
+    act(() => link.click());
+    expect(active()).toEqual(["notice-1"]);
+  });
+
+  it("keeps data-message-id on the notice wrapper for search", () => {
+    render([notice("notice-1", "Scheduled report ready.")]);
+    const rows = host.querySelectorAll('.chat [data-message-id="notice-1"]');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].classList.contains("notice-wrap")).toBe(true);
+    expect(host.querySelector(".transcript-notice[data-message-id]")).toBeNull();
+    expect(find(".notice-wrap details.transcript-notice")).toBeTruthy();
+  });
+
+  it("omits the copy button for a blank notice", () => {
+    render([notice("blank", "   ")]);
+    expect(find('.notice-wrap[data-cell-id="blank"]')).toBeTruthy();
+    expect(find(".cell-copy")).toBeNull();
+  });
+
+  it("keeps tight grouping on the notice wrapper", () => {
+    render([user("row-0", "hello"), notice("notice-1", "Scheduled report ready.")]);
+    const wrap = find('.notice-wrap.tight[data-message-id="notice-1"]');
+    expect(wrap.querySelector("details.transcript-notice")).toBeTruthy();
+    expect(wrap.querySelector("details.tight")).toBeNull();
+  });
+});

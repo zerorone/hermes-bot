@@ -181,6 +181,40 @@ function revealMessage(id: string) {
   window.setTimeout(() => node.classList.remove("flash"), 1200);
 }
 
+function NoticeCell(props: {
+  t: (key: MessageKey) => string;
+  item: TimelineItem;
+  cell?: ReturnType<typeof useActiveCell>;
+  tight: string;
+}) {
+  const { item, cell } = props;
+  const active = cell?.id === item.id;
+  const text = item.text.trim();
+  return (
+    <div
+      className={`notice-wrap${props.tight}`}
+      data-message-id={item.id}
+      data-cell-id={cell && item.id}
+      data-active={active || undefined}
+    >
+      <details className="transcript-notice">
+        <summary>{props.t("chat.notice")}</summary>
+        <p className="notice-body">{item.text}</p>
+      </details>
+      {cell && text && (
+        <CellCopyButton
+          key={cell.scope}
+          t={props.t}
+          text={text}
+          state={active ? cell.state : "idle"}
+          onFocus={() => cell.focus(item.id)}
+          onResult={(ok) => cell.result(item.id, ok)}
+        />
+      )}
+    </div>
+  );
+}
+
 function MessageBubble(props: {
   t: (key: MessageKey) => string;
   item: TimelineItem;
@@ -243,12 +277,7 @@ function MessageBubble(props: {
     </button>
   ) : null;
   if (props.item.notice) {
-    return (
-      <details className={`transcript-notice${tight}`} data-message-id={props.item.id}>
-        <summary>{props.t("chat.notice")}</summary>
-        <p className="notice-body">{props.item.text}</p>
-      </details>
-    );
+    return <NoticeCell t={props.t} item={props.item} cell={props.cell} tight={tight} />;
   }
   const { item } = props;
   const cell = item.role === "assistant" && !shown.trim() ? undefined : props.cell;
