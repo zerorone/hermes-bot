@@ -19,6 +19,7 @@ export async function copyText(text: string): Promise<boolean> {
   }
 
   try {
+    const previous = document.activeElement;
     const field = document.createElement("textarea");
     field.value = text;
     field.setAttribute("readonly", "");
@@ -30,6 +31,9 @@ export async function copyText(text: string): Promise<boolean> {
       return document.execCommand("copy");
     } finally {
       field.remove();
+      // Selecting the field steals focus; put it back on the control that asked to copy.
+      if (previous instanceof HTMLElement && previous.isConnected)
+        previous.focus({ preventScroll: true });
     }
   } catch {
     return false;

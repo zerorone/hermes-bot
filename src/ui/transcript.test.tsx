@@ -9,7 +9,7 @@ import type { TimelineItem } from "../chat/reduce";
 import { emptyWork, type LiveWork } from "../chat/status";
 import { translate } from "../i18n";
 import { SpeechContext, type Speech } from "./speech-context";
-import { consumeDismiss, installOverlayEscape, resetOverlayState } from "./overlays";
+import { consumeDismiss, installOverlayEscape, pushOverlay, resetOverlayState } from "./overlays";
 import { RoomTranscript, Transcript } from "./transcript";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
@@ -163,6 +163,11 @@ describe("message copying", () => {
     expect(host.querySelectorAll(".msg-wrap")).toHaveLength(2);
     expect(find(".file-card")).toBeTruthy();
     expect(find(".cell-copy")).toBeNull();
+    expect(host.querySelectorAll(".msg-wrap[data-cell-id]")).toHaveLength(0);
+    resetOverlayState();
+    act(() => find('[data-message-id="file"]').click());
+    expect(active()).toEqual([]);
+    expect(consumeDismiss()).toBe(false);
   });
 
   const table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
@@ -390,8 +395,13 @@ describe("notice cell copying", () => {
 
   it("omits the copy button for a blank notice", () => {
     render([notice("blank", "   ")]);
-    expect(find('.notice-wrap[data-cell-id="blank"]')).toBeTruthy();
+    expect(find('.notice-wrap[data-message-id="blank"]')).toBeTruthy();
+    expect(find(".notice-wrap[data-cell-id]")).toBeNull();
     expect(find(".cell-copy")).toBeNull();
+    resetOverlayState();
+    act(() => find('.notice-wrap[data-message-id="blank"]').click());
+    expect(active()).toEqual([]);
+    expect(consumeDismiss()).toBe(false);
   });
 
   it("keeps tight grouping on the notice wrapper", () => {
@@ -792,18 +802,47 @@ describe("keyboard and screen reader access", () => {
   });
 
   it("collapses the active cell on the Android back path", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+    renderBot();
+    const button = find('[data-cell-id="row-0"] button[data-testid="cell-copy"]');
+    act(() => button.focus());
+    const closed: string[] = [];
+    pushOverlay("thread", () => closed.push("thread"));
+    expect(active()).toEqual(["row-0"]);
+
+    act(() => {
+      expect(consumeDismiss()).toBe(true);
+    });
+    expect(closed).toEqual([]);
+    expect(active()).toEqual([]);
+    expect(document.activeElement).not.toBe(button);
+
+    vi.setSystemTime(new Date("2026-12-09T12:00:01Z"));
+    act(() => {
+      expect(consumeDismiss()).toBe(true);
+    });
+    expect(closed).toEqual(["thread"]);
+  });
+
+  it("blurs the focused copy button when blank space or outside pointerdown collapses the cell", () => {
     renderBot();
     const button = find('[data-cell-id="row-0"] button[data-testid="cell-copy"]');
     act(() => button.focus());
     expect(active()).toEqual(["row-0"]);
-
-    let closed = false;
-    act(() => {
-      closed = consumeDismiss();
-    });
-    expect(closed).toBe(true);
+    act(() => find(".transcript").click());
     expect(active()).toEqual([]);
     expect(document.activeElement).not.toBe(button);
+    expect(button.parentElement?.matches(":focus-within")).toBe(false);
+
+    act(() => button.focus());
+    expect(active()).toEqual(["row-0"]);
+    act(() => {
+      document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    expect(active()).toEqual([]);
+    expect(document.activeElement).not.toBe(button);
+    expect(button.parentElement?.matches(":focus-within")).toBe(false);
   });
 
   it("announces room copy results outside searchable rows and clears them on dismissal", async () => {
@@ -971,6 +1010,8 @@ describe("touch gestures and the reply guard", () => {
     clickBubble("bot-1");
     expect(active()).toEqual(["bot-1"]);
     expect(onReply).toHaveBeenCalledTimes(1);
+    clickBubble("bot-1");
+    expect(active()).toEqual([]);
   });
 
   it("resets the guard for each gesture in a row", () => {
@@ -987,18 +1028,6 @@ describe("touch gestures and the reply guard", () => {
     });
     clickBubble("bot-1");
     expect(active()).toEqual(["bot-1"]);
-  });
-
-  it("does not swallow the next normal click when the gesture sent no click", () => {
-    renderBot();
-    swipeReply("bot-1");
-    act(() => {
-      vi.advanceTimersByTime(401);
-    });
-    clickBubble("bot-1");
-    expect(active()).toEqual(["bot-1"]);
-    clickBubble("bot-1");
-    expect(active()).toEqual([]);
   });
 
   it("activates without replying on a plain click", () => {

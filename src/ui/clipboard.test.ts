@@ -67,6 +67,28 @@ describe("copyText", () => {
     expect(document.querySelector("textarea")).toBeNull();
   });
 
+  it("restores focus to the element that started the fallback copy", async () => {
+    const button = document.createElement("button");
+    document.body.append(button);
+    button.focus();
+    vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(new Error("denied"));
+    Reflect.set(
+      document,
+      "execCommand",
+      vi.fn(() => {
+        // Browsers move focus into the selected fallback field.
+        document.querySelector<HTMLTextAreaElement>("textarea")?.focus();
+        return true;
+      }),
+    );
+    try {
+      expect(await copyText(text)).toBe(true);
+      expect(document.activeElement).toBe(button);
+    } finally {
+      button.remove();
+    }
+  });
+
   it("returns false and removes the field when every write throws", async () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {
       invoke: vi.fn().mockRejectedValue(new Error("denied")),

@@ -21,7 +21,8 @@ export type OverlayKind =
   | "menu";
 
 const RANK: Record<OverlayKind, number> = {
-  cell: 2,
+  // An active chat cell closes before back leaves the phone conversation.
+  cell: 7,
   // Phone conversation. Back returns to the bots list after every panel on top.
   thread: 5,
   tasks: 10,

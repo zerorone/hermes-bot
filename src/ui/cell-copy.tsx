@@ -34,28 +34,20 @@ export function useActiveCell(
     return () => clearTimeout(timer);
   }, [active]);
 
+  const hasActive = cell != null;
+
   useEffect(() => {
-    if (!active || !container) return;
+    if (!hasActive || !container) return;
     const onPointerDown = (event: PointerEvent) => {
       const root = container.current;
-      if (root && event.target instanceof Node && !root.contains(event.target)) setActive(null);
+      if (root && event.target instanceof Node && !root.contains(event.target)) dismiss();
     };
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, [active, container]);
+  }, [hasActive, container]);
 
   function focus(id: string) {
     if (cell?.id !== id) setActive({ cell: { scope, id }, state: "idle" });
-  }
-
-  function onClick(event: MouseEvent) {
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    if (target.closest('a, button, input, select, textarea, [role="button"]')) return;
-    if (window.getSelection()?.toString()) return;
-    const id = target.closest<HTMLElement>("[data-cell-id]")?.dataset.cellId;
-    if (id == null || id === cell?.id) setActive(null);
-    else focus(id);
   }
 
   function dismiss() {
@@ -64,7 +56,18 @@ export function useActiveCell(
     if (focused instanceof HTMLElement && focused.closest(".cell-copy")) focused.blur();
     setActive(null);
   }
-  useOverlay("cell", cell != null, dismiss);
+
+  function onClick(event: MouseEvent) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('a, button, input, select, textarea, [role="button"]')) return;
+    if (window.getSelection()?.toString()) return;
+    const id = target.closest<HTMLElement>("[data-cell-id]")?.dataset.cellId;
+    if (id == null || id === cell?.id) dismiss();
+    else focus(id);
+  }
+
+  useOverlay("cell", hasActive, dismiss);
 
   function result(id: string, ok: boolean) {
     if (cell?.id !== id) return;

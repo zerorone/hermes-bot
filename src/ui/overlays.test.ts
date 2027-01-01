@@ -62,4 +62,27 @@ describe("overlay stack", () => {
     expect(consumeDismiss()).toBe(true);
     expect(closed).toEqual(["tasks"]);
   });
+
+  it("closes the active cell before the phone conversation, and panels before the cell", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+    const closed: string[] = [];
+    const open = (kind: "thread" | "cell" | "tasks") => {
+      const remove = pushOverlay(kind, () => {
+        closed.push(kind);
+        remove();
+      });
+    };
+    open("thread");
+    open("cell");
+    open("tasks");
+    expect(consumeDismiss()).toBe(true);
+    expect(closed).toEqual(["tasks"]);
+    vi.setSystemTime(new Date("2026-12-09T12:00:01Z"));
+    expect(consumeDismiss()).toBe(true);
+    expect(closed).toEqual(["tasks", "cell"]);
+    vi.setSystemTime(new Date("2026-12-09T12:00:02Z"));
+    expect(consumeDismiss()).toBe(true);
+    expect(closed).toEqual(["tasks", "cell", "thread"]);
+  });
 });

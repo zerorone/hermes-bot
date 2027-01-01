@@ -37,6 +37,17 @@ function HistorySkeleton() {
   );
 }
 
+function CellAnnouncement(props: {
+  t: (key: MessageKey) => string;
+  announcement: MessageKey | null;
+}) {
+  return (
+    <span className="sr-only" role="status" aria-live="polite">
+      {props.announcement && props.t(props.announcement)}
+    </span>
+  );
+}
+
 export function RoomTranscript(props: {
   t: (key: MessageKey) => string;
   scope: string;
@@ -70,13 +81,8 @@ export function RoomTranscript(props: {
   const slots = replayed.slots;
   const contentKey = `${items.length}:${items.at(-1)?.text.length ?? 0}:${props.pending}`;
   const stick = useStick(contentKey);
-  const messages = items.filter((item) => item.kind === "message");
-  const cell = useActiveCell(props.scope, messages, stick.ref);
-  const announcement = (
-    <span className="sr-only" role="status" aria-live="polite">
-      {cell.announcement && props.t(cell.announcement)}
-    </span>
-  );
+  const cell = useActiveCell(props.scope, items, stick.ref);
+  const announcement = <CellAnnouncement t={props.t} announcement={cell.announcement} />;
   useEffect(() => {
     props.bindJump(() => stick.jump("auto"));
   });
@@ -197,12 +203,13 @@ function revealMessage(id: string) {
 function NoticeCell(props: {
   t: (key: MessageKey) => string;
   item: TimelineItem;
-  cell?: ReturnType<typeof useActiveCell>;
+  cell: ReturnType<typeof useActiveCell>;
   tight: string;
 }) {
-  const { item, cell } = props;
-  const active = cell?.id === item.id;
+  const { item } = props;
   const text = item.text.trim();
+  const cell = text ? props.cell : undefined;
+  const active = cell?.id === item.id;
   return (
     <div
       className={`notice-wrap${props.tight}`}
@@ -214,7 +221,7 @@ function NoticeCell(props: {
         <summary>{props.t("chat.notice")}</summary>
         <p className="notice-body">{item.text}</p>
       </details>
-      {cell && text && (
+      {cell && (
         <CellCopyButton
           key={cell.scope}
           t={props.t}
@@ -231,7 +238,7 @@ function NoticeCell(props: {
 function MessageBubble(props: {
   t: (key: MessageKey) => string;
   item: TimelineItem;
-  cell?: ReturnType<typeof useActiveCell>;
+  cell: ReturnType<typeof useActiveCell>;
   tight?: boolean;
   serverUrl: string;
   profile: string;
@@ -295,7 +302,7 @@ function MessageBubble(props: {
     return <NoticeCell t={props.t} item={props.item} cell={props.cell} tight={tight} />;
   }
   const { item } = props;
-  const cell = item.role === "assistant" && !shown.trim() ? undefined : props.cell;
+  const cell = shown.trim() ? props.cell : undefined;
   const active = cell?.id === item.id;
   const copyButton = cell && (
     <CellCopyButton
@@ -445,11 +452,7 @@ export function Transcript(props: {
   });
   const messages = props.items.filter((item) => item.kind === "message");
   const cell = useActiveCell(props.scope, messages, stick.ref);
-  const announcement = (
-    <span className="sr-only" role="status" aria-live="polite">
-      {cell.announcement && props.t(cell.announcement)}
-    </span>
-  );
+  const announcement = <CellAnnouncement t={props.t} announcement={cell.announcement} />;
   const statusOn =
     (props.unified != null && props.unified.visual !== "idle") ||
     props.slots.length > 0 ||

@@ -6,7 +6,7 @@ All notable changes to Hermes Bot are documented here. The format follows [Keep 
 
 ### Added
 
-- Copy a message from the chat. Click a user message, a bot reply or a notice line and a copy button appears inside that cell; it copies the cell's Markdown source as plain text. The same works in rooms, by touch or from the keyboard, and the button stays hidden until the cell is active or focused.
+- Copy a message from the chat. Click a user message, a bot reply or a notice line and a copy button appears on the inner side of that message; it copies the cell's Markdown source as plain text. The same works in rooms, by touch or from the keyboard, and the button stays hidden until the cell is active or focused.
 
 ## [0.18.3] - 2026-12-23
 

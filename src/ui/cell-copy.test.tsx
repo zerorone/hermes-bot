@@ -104,9 +104,10 @@ describe("CellCopyButton", () => {
 describe("useActiveCell", () => {
   let root: Root;
   let cell: ReturnType<typeof useActiveCell>;
+  const container = { current: document.createElement("div") };
 
   function Probe() {
-    cell = useActiveCell("chat", [{ id: "a" }, { id: "b" }]);
+    cell = useActiveCell("chat", [{ id: "a" }, { id: "b" }], container);
     return null;
   }
 
@@ -119,6 +120,26 @@ describe("useActiveCell", () => {
   afterEach(() => {
     act(() => root.unmount());
     vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the outside pointerdown listener across state changes of the active cell", () => {
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const pointer = (spy: typeof add) =>
+      spy.mock.calls.filter(([type]) => type === "pointerdown").length;
+
+    act(() => cell.focus("a"));
+    expect(pointer(add)).toBe(1);
+    act(() => cell.result("a", true));
+    expect(cell.state).toBe("copied");
+    act(() => {
+      vi.advanceTimersByTime(1600);
+    });
+    expect(cell.state).toBe("idle");
+    expect(cell.id).toBe("a");
+    expect(pointer(add)).toBe(1);
+    expect(pointer(remove)).toBe(0);
   });
 
   it("keeps the focused cell active and resets feedback 1.6s after the latest result", () => {
