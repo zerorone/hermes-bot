@@ -200,47 +200,37 @@ function MessageBubble(props: {
   const prose = props.item.role === "assistant" ? directiveProse(splitDirectives(body)) : body;
   const files = mergeFiles(props.item.files ?? [], filesInMessage(prose));
   const shown = stripFileMentions(prose);
+  const excerpt = shown || prose;
+  const handle = props.item.handle || undefined;
   const author =
     props.item.role === "user" ? props.you : props.item.actor || props.profile || props.you;
   const replyTo = () =>
-    props.onReply({
-      author,
-      excerpt: shown || prose,
-      targetId: props.item.id,
-      mention: props.item.handle || undefined,
-    });
+    props.onReply({ author, excerpt, targetId: props.item.id, mention: handle });
   const replyOk = canReply({
     role: props.item.role,
-    text: shown || prose,
+    text: excerpt,
     streaming: props.item.streaming,
   });
   const gesture = useRef<{ x: number; y: number; at: number } | null>(null);
   const speech = useSpeech();
   const speaking = speech.speakingId === props.item.id;
-  const speakOk = speech.available && replyOk && props.item.role === "assistant";
+  const speakOk = speech.available && replyOk;
+  const speakLabel = !speaking
+    ? "voice.speak"
+    : speech.phase === "loading"
+      ? "voice.speakLoading"
+      : "voice.speakStop";
   const speakButton = speakOk ? (
     <button
       type="button"
       data-testid="speak"
       className={speaking ? "speak-btn speaking" : "speak-btn"}
       aria-pressed={speaking}
-      aria-label={props.t(
-        !speaking
-          ? "voice.speak"
-          : speech.phase === "loading"
-            ? "voice.speakLoading"
-            : "voice.speakStop",
-      )}
-      title={props.t(
-        !speaking
-          ? "voice.speak"
-          : speech.phase === "loading"
-            ? "voice.speakLoading"
-            : "voice.speakStop",
-      )}
+      aria-label={props.t(speakLabel)}
+      title={props.t(speakLabel)}
       onClick={() => {
         if (speaking) speech.stop();
-        else void speech.speak(props.item.id, body, props.item.handle || undefined);
+        else void speech.speak(props.item.id, body, handle);
       }}
     >
       <SpeakerIcon />
@@ -289,6 +279,7 @@ function MessageBubble(props: {
     );
   }
   const who = item.actor;
+  const profile = handle || props.profile;
   return (
     <div
       className={`assistant-wrap${tight}${speaking ? " is-speaking" : ""}`}
@@ -340,12 +331,7 @@ function MessageBubble(props: {
             if (replyOk && coarsePointer()) event.preventDefault();
           }}
         >
-          <AssistantContent
-            t={props.t}
-            text={body}
-            serverUrl={props.serverUrl}
-            profile={props.item.handle || props.profile}
-          />
+          <AssistantContent t={props.t} text={body} serverUrl={props.serverUrl} profile={profile} />
         </article>
         {(replyOk || cell) && (
           <span className="msg-tools">
@@ -368,12 +354,7 @@ function MessageBubble(props: {
         )}
       </div>
       {speakButton ? <div className="msg-touch-actions">{speakButton}</div> : null}
-      <FileCards
-        t={props.t}
-        files={files}
-        serverUrl={props.serverUrl}
-        profile={props.item.handle || props.profile}
-      />
+      <FileCards t={props.t} files={files} serverUrl={props.serverUrl} profile={profile} />
     </div>
   );
 }
