@@ -8,6 +8,7 @@ import type { TimelineItem } from "../chat/reduce";
 import { emptyWork, type LiveWork } from "../chat/status";
 import { translate } from "../i18n";
 import { SpeechContext, type Speech } from "./speech-context";
+import { consumeDismiss, installOverlayEscape, resetOverlayState } from "./overlays";
 import { RoomTranscript, Transcript } from "./transcript";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
@@ -659,5 +660,208 @@ describe("room transcript copying and lifecycle", () => {
       expect(active()).toEqual([]);
       expect(find(selector).closest("[data-cell-id]")).toBeNull();
     }
+  });
+});
+
+describe("keyboard and screen reader access", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
+  const active = () =>
+    Array.from(
+      host.querySelectorAll<HTMLElement>('[data-active="true"]'),
+      (row) => row.dataset.cellId,
+    );
+  const roomEvent = (kind: string, id: string, text: string): RoomLogEvent => ({
+    seq: 1,
+    event_id: id,
+    kind,
+    payload: { text },
+  });
+  const roomRows = [
+    roomEvent("message.user", "row-0", "first"),
+    roomEvent("message.user", "row-1", "second"),
+  ];
+
+  beforeEach(() => {
+    installOverlayEscape();
+    resetOverlayState();
+    host = document.createElement("div");
+    host.className = "chat";
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    resetOverlayState();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function renderBot(rows: TimelineItem[] = [user("row-0", "first"), user("row-1", "second")]) {
+    act(() => {
+      root.render(
+        <Transcript
+          t={(key) => translate("en", key)}
+          scope="session-1"
+          items={rows}
+          pending={false}
+          prompts={[]}
+          slots={[]}
+          work={emptyWork()}
+          serverUrl="http://localhost"
+          profile="bot"
+          profileLabel="Bot"
+          onAnswer={vi.fn()}
+          onReply={vi.fn()}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  function renderRoom(events: RoomLogEvent[] = roomRows, pending = false) {
+    act(() => {
+      root.render(
+        <RoomTranscript
+          t={(key) => translate("en", key)}
+          scope="room-1"
+          events={events}
+          pending={pending}
+          prompts={[]}
+          serverUrl="http://localhost"
+          cards={{}}
+          onAnswer={vi.fn()}
+          onReply={vi.fn()}
+          bindJump={vi.fn()}
+        />,
+      );
+    });
+  }
+
+  it("keeps an inactive copy button in the tab order and activates its cell on focus", () => {
+    renderBot();
+    const button = find('[data-cell-id="row-0"] button[data-testid="cell-copy"]');
+    expect(button.tabIndex).toBe(0);
+    expect(button.hasAttribute("tabindex")).toBe(false);
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    expect(active()).toEqual([]);
+
+    act(() => button.focus());
+    expect(document.activeElement).toBe(button);
+    expect(active()).toEqual(["row-0"]);
+    expect(find('.msg-wrap[data-active="true"] > .cell-copy > button')).toBe(button);
+  });
+
+  it("copies from the focused button and announces the result", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    renderBot();
+    const button = find('[data-cell-id="row-0"] button[data-testid="cell-copy"]');
+    const status = find('.sr-only[role="status"]');
+    expect(status.parentElement).toBe(find(".transcript"));
+    expect(status.closest("[data-message-id]")).toBeNull();
+    expect(status.textContent).toBe("");
+
+    act(() => button.focus());
+    await act(async () => button.click());
+    expect(write).toHaveBeenCalledExactlyOnceWith("first");
+    expect(active()).toEqual(["row-0"]);
+    expect(button.parentElement?.dataset.state).toBe("copied");
+    expect(status.textContent).toBe("Copied");
+  });
+
+  it("collapses the active cell and blurs its button on Escape", async () => {
+    vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    renderBot();
+    const button = find('[data-cell-id="row-0"] button[data-testid="cell-copy"]');
+    act(() => button.focus());
+    await act(async () => button.click());
+    expect(active()).toEqual(["row-0"]);
+    expect(find('.sr-only[role="status"]').textContent).toBe("Copied");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(active()).toEqual([]);
+    expect(document.activeElement).not.toBe(button);
+    expect(button.parentElement?.dataset.state).toBe("idle");
+    expect(find('.sr-only[role="status"]').textContent).toBe("");
+  });
+
+  it("collapses the active cell on the Android back path", () => {
+    renderBot();
+    const button = find('[data-cell-id="row-0"] button[data-testid="cell-copy"]');
+    act(() => button.focus());
+    expect(active()).toEqual(["row-0"]);
+
+    let closed = false;
+    act(() => {
+      closed = consumeDismiss();
+    });
+    expect(closed).toBe(true);
+    expect(active()).toEqual([]);
+    expect(document.activeElement).not.toBe(button);
+  });
+
+  it("announces room copy results outside searchable rows and clears them on dismissal", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    renderRoom();
+    const statuses = host.querySelectorAll('.sr-only[role="status"][aria-live="polite"]');
+    expect(statuses).toHaveLength(1);
+    const status = statuses[0];
+    expect(status.parentElement).toBe(find(".transcript"));
+    expect(status.closest("[data-message-id]")).toBeNull();
+    expect(status.textContent).toBe("");
+
+    act(() => find('[data-message-id="row-0"]').click());
+    const button = find('.msg-wrap[data-active="true"] > .cell-copy > button');
+    await act(async () => button.click());
+    expect(write).toHaveBeenCalledExactlyOnceWith("first");
+    expect(status.textContent).toBe("Copied");
+
+    write.mockRejectedValueOnce(new Error("denied"));
+    await act(async () => button.click());
+    expect(status.textContent).toBe("Could not copy");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(active()).toEqual([]);
+    expect(status.textContent).toBe("");
+  });
+
+  it("keeps the room status region on the pending skeleton and empty branches", () => {
+    renderRoom([], true);
+    expect(find('.sr-only[role="status"]').parentElement?.className).toContain("transcript");
+    expect(find(".sr-only").closest("[data-message-id]")).toBeNull();
+
+    renderRoom([], false);
+    const status = find('.sr-only[role="status"]');
+    expect(status.parentElement?.className).toContain("transcript");
+    expect(status.textContent).toBe("");
+  });
+
+  it("resets the copy state to idle and clears the announcement after 1.6s", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    renderBot([user("row-0", "first")]);
+    const button = find('button[data-testid="cell-copy"]');
+    act(() => button.focus());
+    await act(async () => button.click());
+    expect(button.parentElement?.dataset.state).toBe("copied");
+    expect(find('.sr-only[role="status"]').textContent).toBe("Copied");
+
+    act(() => {
+      vi.advanceTimersByTime(1599);
+    });
+    expect(button.parentElement?.dataset.state).toBe("copied");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(button.parentElement?.dataset.state).toBe("idle");
+    expect(find('.sr-only[role="status"]').textContent).toBe("");
+    expect(active()).toEqual(["row-0"]);
   });
 });

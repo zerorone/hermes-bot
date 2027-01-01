@@ -72,6 +72,11 @@ export function RoomTranscript(props: {
   const stick = useStick(contentKey);
   const messages = items.filter((item) => item.kind === "message");
   const cell = useActiveCell(props.scope, messages, stick.ref);
+  const announcement = (
+    <span className="sr-only" role="status" aria-live="polite">
+      {cell.announcement && props.t(cell.announcement)}
+    </span>
+  );
   useEffect(() => {
     props.bindJump(() => stick.jump("auto"));
   });
@@ -88,6 +93,7 @@ export function RoomTranscript(props: {
       <div className="transcript-wrap">
         <div className="transcript" data-testid="room-log">
           <HistorySkeleton />
+          {announcement}
         </div>
       </div>
     );
@@ -96,6 +102,7 @@ export function RoomTranscript(props: {
     return (
       <div className="transcript empty" data-testid="room-log">
         <p>{props.t("room.empty")}</p>
+        {announcement}
       </div>
     );
   }
@@ -162,6 +169,7 @@ export function RoomTranscript(props: {
             onAck={props.onAck}
           />
         ))}
+        {announcement}
       </div>
       {stick.showNew ? (
         <button type="button" className="jump-bottom" onClick={() => stick.jump("smooth")}>

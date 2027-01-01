@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import type { MessageKey } from "../i18n";
 import { copyText } from "./clipboard";
+import { useOverlay } from "./overlays";
 import { CheckIcon, ClipboardIcon } from "./icons";
 
 const labels = {
@@ -56,6 +57,14 @@ export function useActiveCell(
     if (id == null || id === cell?.id) setActive(null);
     else focus(id);
   }
+
+  function dismiss() {
+    const focused = document.activeElement;
+    // :focus-within keeps the slot visible, so collapse has to release focus too.
+    if (focused instanceof HTMLElement && focused.closest(".cell-copy")) focused.blur();
+    setActive(null);
+  }
+  useOverlay("cell", cell != null, dismiss);
 
   function result(id: string, ok: boolean) {
     if (cell?.id !== id) return;
